@@ -1,6 +1,8 @@
 use futures::StreamExt;
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::session_description::{SdpType, SessionDescription};
+use libwebrtc::video_frame::VideoFormatType;
+use libwebrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::{ice_candidate::IceCandidate, peer_connection_factory::RtcConfiguration};
@@ -8,9 +10,8 @@ use libwebrtc::{peer_connection::*, peer_connection_factory::*};
 use nokhwa::utils::CameraFormat;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
-use tokio;
 use tokio::sync::mpsc;
+use yuv::{BufferStoreMut, YuvPackedImage, YuvPlanarImageMut, yuyv422_to_yuv420};
 
 #[derive(Serialize, Deserialize)]
 struct ConnectionInvitation {
@@ -25,8 +26,7 @@ struct Candidate {
     candidate: String,
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([400.0, 370.0])
@@ -39,192 +39,14 @@ async fn main() {
     };
 
     let _ = env_logger::builder().try_init();
-    let factory = PeerConnectionFactory::default();
 
-    let mut config = RtcConfiguration::default();
-    config.ice_servers = vec![IceServer {
-        urls: vec!["stun:stun1.l.google.com:19302".to_string()],
-        username: "".into(),
-        password: "".into(),
-    }];
-    config.continual_gathering_policy = ContinualGatheringPolicy::GatherOnce;
-    config.ice_transport_type = IceTransportsType::All;
-    config.enable_sctp_snap = false;
-
-    let peer_connection = factory.create_peer_connection(config.clone()).unwrap();
-
-    let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<IceCandidate>();
-    let (ice_done_tx, ice_done_rx) = tokio::sync::oneshot::channel();
-    let mut ice_done_tx = Some(ice_done_tx);
-
-    peer_connection.on_ice_candidate(Some(Box::new(move |candidate| {
-        ice_tx.send(candidate).unwrap();
-    })));
-
-    peer_connection.on_ice_gathering_state_change(Some(Box::new(move |state| {
-        if state == IceGatheringState::Complete {
-            // trick to prove to compiler that there's only one send over channel
-            if let Some(tx) = ice_done_tx.take() {
-                tx.send(()).unwrap();
-            }
-        }
-    })));
-
-    peer_connection.on_connection_state_change(Some(Box::new(move |state| {
-        if state == PeerConnectionState::Connected {
-            println!("Connected!");
-        }
-    })));
-
-    let video_source = NativeVideoSource::new(
-        VideoResolution {
-            width: 640,
-            height: 480,
-        },
-        false,
-    );
-
-    // clone is required. we push frames to original video_source
-    let video_track = libwebrtc::media_stream_track::MediaStreamTrack::Video(
-        factory.create_video_track("webcam", video_source.clone()),
-    );
-    peer_connection.add_track(video_track, &["0"]).unwrap();
-
-    let rt = tokio::runtime::Handle::current();
-    let mut frame_counter = 0;
-    peer_connection.on_track(Some(Box::new(move |event| {
-        println!("received track");
-        if let libwebrtc::media_stream_track::MediaStreamTrack::Video(track) = event.track {
-            rt.spawn(async move {
-                let mut stream = libwebrtc::video_stream::native::NativeVideoStream::new(track);
-                while let Some(frame) = stream.next().await {
-                    println!(
-                        "received frame {}x{}, {}",
-                        frame.buffer.width(),
-                        frame.buffer.height(),
-                        frame_counter
-                    );
-                    frame_counter += 1;
-                }
-            });
-        }
-    })));
-
-    println!("Initiating (i) or receiving (r)?");
-    let mut buf = String::new();
-    std::io::stdin().read_line(&mut buf).unwrap();
-    let answer = buf.trim();
-    if answer == "i" {
-        let offer = peer_connection
-            .create_offer(OfferOptions {
-                offer_to_receive_video: Some(true),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-        peer_connection
-            .set_local_description(offer.clone())
-            .await
-            .unwrap();
-
-        ice_done_rx.await.unwrap();
-        let mut ice_candidates = Vec::new();
-
-        while let Ok(candidate) = ice_rx.try_recv() {
-            ice_candidates.push(candidate);
-        }
-
-        let offer = ConnectionInvitation {
-            sdp: offer.to_string(),
-            candidates: ice_candidates
-                .iter()
-                .map(|c| Candidate {
-                    mid: c.sdp_mid(),
-                    mline_index: c.sdp_mline_index(),
-                    candidate: c.candidate(),
-                })
-                .collect(),
-        };
-        println!("Your offer: {}", serde_json::to_string(&offer).unwrap());
-
-        println!("Enter the name of the file with the other user's answer.");
-        buf.clear();
-        std::io::stdin().read_line(&mut buf).unwrap();
-        let ser_ans = std::fs::read_to_string(buf.trim()).unwrap();
-        let answer: ConnectionInvitation = serde_json::from_str(&ser_ans).unwrap();
-        let sdp = SessionDescription::parse(&answer.sdp, SdpType::Answer).unwrap();
-
-        peer_connection.set_remote_description(sdp).await.unwrap();
-
-        for candidate in answer.candidates {
-            let ice =
-                IceCandidate::parse(&candidate.mid, candidate.mline_index, &candidate.candidate)
-                    .unwrap();
-
-            peer_connection.add_ice_candidate(ice).await.unwrap();
-        }
-    } else if answer == "r" {
-        println!("Enter the name of the file with the other user's offer.");
-        buf.clear();
-        std::io::stdin().read_line(&mut buf).unwrap();
-        let ser_off = std::fs::read_to_string(buf.trim()).unwrap();
-        let offer: ConnectionInvitation = serde_json::from_str(&ser_off).unwrap();
-        let sdp = SessionDescription::parse(&offer.sdp, SdpType::Offer).unwrap();
-
-        peer_connection.set_remote_description(sdp).await.unwrap();
-
-        for candidate in offer.candidates {
-            let ice =
-                IceCandidate::parse(&candidate.mid, candidate.mline_index, &candidate.candidate)
-                    .unwrap();
-
-            peer_connection.add_ice_candidate(ice).await.unwrap();
-        }
-
-        let answer = peer_connection
-            .create_answer(AnswerOptions::default())
-            .await
-            .unwrap();
-        peer_connection
-            .set_local_description(answer.clone())
-            .await
-            .unwrap();
-
-        ice_done_rx.await.unwrap();
-        let mut ice_candidates = Vec::new();
-
-        while let Ok(candidate) = ice_rx.try_recv() {
-            ice_candidates.push(candidate);
-        }
-
-        let answer = ConnectionInvitation {
-            sdp: answer.to_string(),
-            candidates: ice_candidates
-                .iter()
-                .map(|c| Candidate {
-                    mid: c.sdp_mid(),
-                    mline_index: c.sdp_mline_index(),
-                    candidate: c.candidate(),
-                })
-                .collect(),
-        };
-
-        println!("Your answer: {}", serde_json::to_string(&answer).unwrap());
-    } else {
-        std::process::exit(0);
-    }
-
-    for _ in 0..1_000 {
-        video_source.capture_frame(&libwebrtc::video_frame::VideoFrame::new(
-            libwebrtc::video_frame::VideoRotation::VideoRotation0,
-            libwebrtc::video_frame::I420Buffer::new_black(640, 480),
-        ));
-    }
-
-    peer_connection.close();
-
-    eframe::run_native("Acute", options, Box::new(|cc| Ok(Box::new(App::new(cc))))).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    eframe::run_native(
+        "Acute",
+        options,
+        Box::new(|cc| Ok(Box::new(rt.block_on(App::new(cc))))),
+    )
+    .unwrap();
 }
 
 use eframe::egui::{
@@ -239,11 +61,12 @@ struct App {
     texture: eframe::wgpu::Texture,
     texture_id: egui::TextureId,
     latest_frame: Arc<Mutex<Option<Vec<u8>>>>,
+
     shape: AppShape,
     fill_color: AppColor,
 
     _camera: nokhwa::CallbackCamera,
-    _last_frame_timestamp: Arc<Mutex<Instant>>,
+    _peer_connection: PeerConnection,
 }
 
 enum AppShape {
@@ -270,61 +93,53 @@ impl AppColor {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // first camera in system
-        let index = nokhwa::utils::CameraIndex::Index(0);
-        // request a sufficient camera
+    async fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ideal_format_type =
             CameraFormat::new_from(640, 480, nokhwa::utils::FrameFormat::YUYV, 30);
         let requested = nokhwa::utils::RequestedFormat::new::<nokhwa::pixel_format::RgbAFormat>(
             nokhwa::utils::RequestedFormatType::Closest(ideal_format_type),
         );
 
-        let latest_frame = Arc::new(Mutex::new(None));
-        let ctx = cc.egui_ctx.clone();
-        let latest_frame_ptr = latest_frame.clone();
+        let video_source = NativeVideoSource::new(
+            VideoResolution {
+                width: 640,
+                height: 480,
+            },
+            false,
+        );
 
-        let _last_frame_timestamp = Arc::new(Mutex::new(Instant::now()));
-        let last_frame_timestamp_ptr = _last_frame_timestamp.clone();
+        let camera_candidates = nokhwa::query(nokhwa::utils::ApiBackend::Auto).unwrap();
+        let mut camera = camera_candidates
+            .iter()
+            .find_map(|info| {
+                let capture_source = video_source.clone();
 
-        // make the camera
-        let mut camera = nokhwa::CallbackCamera::new(index, requested, move |buffer| {
-            let res = buffer.resolution();
-            let mut rgba = vec![0; (res.width() * res.height() * 4) as usize];
-            let yuv_image = yuv::YuvPackedImage {
-                yuy: buffer.buffer(),
-                yuy_stride: res.width() * 2,
-                width: res.width(),
-                height: res.height(),
-            };
+                let camera =
+                    nokhwa::CallbackCamera::new(info.index().clone(), requested, move |buffer| {
+                        let res = buffer.resolution();
+                        let yuv_image = yuv::YuvPackedImage {
+                            yuy: buffer.buffer(),
+                            yuy_stride: res.width() * 2,
+                            width: res.width(),
+                            height: res.height(),
+                        };
 
-            // TODO should branch based on camera output? yuyv vs mjpeg, and default to slower pass
-            if yuv::yuyv422_to_rgba(
-                &yuv_image,
-                &mut rgba,
-                res.width() * 4,
-                yuv::YuvRange::Full,
-                yuv::YuvStandardMatrix::Bt709,
-            )
-            .is_ok()
-            {
-                *latest_frame_ptr.lock().unwrap() = Some(rgba);
+                        let i420_buf = yuyv422_to_i420_buf(&yuv_image);
+                        capture_source.capture_frame(&VideoFrame::new(
+                            VideoRotation::VideoRotation0,
+                            i420_buf,
+                        ));
+                    });
 
-                let current_timestamp = Instant::now();
-                let since_last_timestamp =
-                    Instant::now().duration_since(*last_frame_timestamp_ptr.lock().unwrap());
-                #[cfg(debug_assertions)]
-                println!(
-                    "been {:?}, approx. FPS {}",
-                    since_last_timestamp.as_millis(),
-                    since_last_timestamp.as_secs_f64().recip().round()
-                );
-                *last_frame_timestamp_ptr.lock().unwrap() = current_timestamp;
-
-                ctx.request_repaint(); // wake egui for the new frame
-            }
-        })
-        .unwrap();
+                match camera {
+                    Ok(camera) => Some(camera),
+                    Err(err) => {
+                        println!("{}: {err}", info.human_name());
+                        None
+                    }
+                }
+            })
+            .unwrap();
 
         let res = camera.resolution().unwrap();
         let render_state = cc.wgpu_render_state.as_ref().unwrap();
@@ -354,15 +169,211 @@ impl App {
             eframe::wgpu::FilterMode::Linear,
         );
 
+        let factory = PeerConnectionFactory::default();
+
+        let mut config = RtcConfiguration::default();
+        config.ice_servers = vec![IceServer {
+            urls: vec!["stun:stun1.l.google.com:19302".to_string()],
+            username: "".into(),
+            password: "".into(),
+        }];
+        config.continual_gathering_policy = ContinualGatheringPolicy::GatherOnce;
+        config.ice_transport_type = IceTransportsType::All;
+        config.enable_sctp_snap = false;
+
+        let peer_connection = factory.create_peer_connection(config.clone()).unwrap();
+
+        let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<IceCandidate>();
+        let (ice_done_tx, ice_done_rx) = tokio::sync::oneshot::channel();
+        let mut ice_done_tx = Some(ice_done_tx);
+
+        peer_connection.on_ice_candidate(Some(Box::new(move |candidate| {
+            ice_tx.send(candidate).unwrap();
+        })));
+
+        peer_connection.on_ice_gathering_state_change(Some(Box::new(move |state| {
+            if state == IceGatheringState::Complete {
+                // trick to prove to compiler that there's only one send over this channel
+                if let Some(tx) = ice_done_tx.take() {
+                    tx.send(()).unwrap();
+                }
+            }
+        })));
+
+        peer_connection.on_connection_state_change(Some(Box::new(move |state| {
+            if state == PeerConnectionState::Connected {
+                println!("Connected!");
+            }
+        })));
+
+        // clone is required. we push frames to original video_source
+        let video_track = libwebrtc::media_stream_track::MediaStreamTrack::Video(
+            factory.create_video_track("webcam", video_source.clone()),
+        );
+        peer_connection.add_track(video_track, &["0"]).unwrap();
+
+        let rt = tokio::runtime::Handle::current();
+        let latest_frame = Arc::new(Mutex::new(None));
+        let ctx = cc.egui_ctx.clone();
+        let remote_frame = latest_frame.clone();
+
+        peer_connection.on_track(Some(Box::new(move |event| {
+            println!("received track");
+            if let libwebrtc::media_stream_track::MediaStreamTrack::Video(track) = event.track {
+                let latest_frame = remote_frame.clone();
+                let ctx = ctx.clone();
+
+                rt.spawn(async move {
+                    let mut frame_counter = 0;
+                    let mut stream = libwebrtc::video_stream::native::NativeVideoStream::new(track);
+                    while let Some(frame) = stream.next().await {
+                        println!(
+                            "received frame {}x{}, {}",
+                            frame.buffer.width(),
+                            frame.buffer.height(),
+                            frame_counter
+                        );
+                        frame_counter += 1;
+
+                        let w = frame.buffer.width();
+                        let h = frame.buffer.height();
+                        let mut rgba_buf = vec![0; (w * h * 4) as usize];
+
+                        frame.buffer.to_argb(
+                            VideoFormatType::ABGR,
+                            &mut rgba_buf,
+                            w * 4,
+                            w as i32,
+                            h as i32,
+                        );
+
+                        *latest_frame.lock().unwrap() = Some(rgba_buf);
+                        ctx.request_repaint(); // wake egui for next frame
+                    }
+                });
+            }
+        })));
+
+        println!("Initiating (i) or receiving (r)?");
+        let mut buf = String::new();
+        std::io::stdin().read_line(&mut buf).unwrap();
+        let answer = buf.trim();
+        if answer == "i" {
+            let offer = peer_connection
+                .create_offer(OfferOptions {
+                    offer_to_receive_video: Some(true),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            peer_connection
+                .set_local_description(offer.clone())
+                .await
+                .unwrap();
+
+            ice_done_rx.await.unwrap();
+            let mut ice_candidates = Vec::new();
+
+            while let Ok(candidate) = ice_rx.try_recv() {
+                ice_candidates.push(candidate);
+            }
+
+            let offer = ConnectionInvitation {
+                sdp: offer.to_string(),
+                candidates: ice_candidates
+                    .iter()
+                    .map(|c| Candidate {
+                        mid: c.sdp_mid(),
+                        mline_index: c.sdp_mline_index(),
+                        candidate: c.candidate(),
+                    })
+                    .collect(),
+            };
+            println!("Your offer: {}", serde_json::to_string(&offer).unwrap());
+
+            println!("Enter the name of the file with the other user's answer.");
+            buf.clear();
+            std::io::stdin().read_line(&mut buf).unwrap();
+            let ser_ans = std::fs::read_to_string(buf.trim()).unwrap();
+            let answer: ConnectionInvitation = serde_json::from_str(&ser_ans).unwrap();
+            let sdp = SessionDescription::parse(&answer.sdp, SdpType::Answer).unwrap();
+
+            peer_connection.set_remote_description(sdp).await.unwrap();
+
+            for candidate in answer.candidates {
+                let ice = IceCandidate::parse(
+                    &candidate.mid,
+                    candidate.mline_index,
+                    &candidate.candidate,
+                )
+                .unwrap();
+
+                peer_connection.add_ice_candidate(ice).await.unwrap();
+            }
+        } else if answer == "r" {
+            println!("Enter the name of the file with the other user's offer.");
+            buf.clear();
+            std::io::stdin().read_line(&mut buf).unwrap();
+            let ser_off = std::fs::read_to_string(buf.trim()).unwrap();
+            let offer: ConnectionInvitation = serde_json::from_str(&ser_off).unwrap();
+            let sdp = SessionDescription::parse(&offer.sdp, SdpType::Offer).unwrap();
+
+            peer_connection.set_remote_description(sdp).await.unwrap();
+
+            for candidate in offer.candidates {
+                let ice = IceCandidate::parse(
+                    &candidate.mid,
+                    candidate.mline_index,
+                    &candidate.candidate,
+                )
+                .unwrap();
+
+                peer_connection.add_ice_candidate(ice).await.unwrap();
+            }
+
+            let answer = peer_connection
+                .create_answer(AnswerOptions::default())
+                .await
+                .unwrap();
+            peer_connection
+                .set_local_description(answer.clone())
+                .await
+                .unwrap();
+
+            ice_done_rx.await.unwrap();
+            let mut ice_candidates = Vec::new();
+
+            while let Ok(candidate) = ice_rx.try_recv() {
+                ice_candidates.push(candidate);
+            }
+
+            let answer = ConnectionInvitation {
+                sdp: answer.to_string(),
+                candidates: ice_candidates
+                    .iter()
+                    .map(|c| Candidate {
+                        mid: c.sdp_mid(),
+                        mline_index: c.sdp_mline_index(),
+                        candidate: c.candidate(),
+                    })
+                    .collect(),
+            };
+
+            println!("Your answer: {}", serde_json::to_string(&answer).unwrap());
+        } else {
+            std::process::exit(0);
+        }
+
         camera.open_stream().unwrap();
 
         App {
             _camera: camera,
+            _peer_connection: peer_connection,
             camera_res: res,
-            texture: texture,
-            texture_id: texture_id,
+            texture,
+            texture_id,
             latest_frame,
-            _last_frame_timestamp,
             shape: AppShape::Circle,
             fill_color: AppColor::Pink,
         }
@@ -376,8 +387,8 @@ impl eframe::App for App {
 
     fn logic(&mut self, _ctx: &egui::Context, frame: &mut eframe::Frame) {
         let res = self.camera_res;
-        let next_frame = self.latest_frame.lock().unwrap();
-        if let Some(frame_data) = &*next_frame {
+        let next_frame = self.latest_frame.lock().unwrap().take();
+        if let Some(frame_data) = next_frame {
             frame.wgpu_render_state().unwrap().queue.write_texture(
                 eframe::wgpu::TexelCopyTextureInfo {
                     texture: &self.texture,
@@ -453,6 +464,27 @@ impl eframe::App for App {
             }
         }
     }
+}
+
+fn yuyv422_to_i420_buf(img: &YuvPackedImage<u8>) -> I420Buffer {
+    let mut i420_buf = I420Buffer::new(img.width, img.height);
+    let (y_buf, u_buf, v_buf) = i420_buf.data_mut();
+
+    let uv_width = img.width.div_ceil(2);
+
+    let mut planar_dst = YuvPlanarImageMut {
+        y_plane: BufferStoreMut::Borrowed(y_buf),
+        y_stride: img.width,
+        u_plane: BufferStoreMut::Borrowed(u_buf),
+        u_stride: uv_width,
+        v_plane: BufferStoreMut::Borrowed(v_buf),
+        v_stride: uv_width,
+        width: img.width,
+        height: img.height,
+    };
+
+    yuyv422_to_yuv420(&mut planar_dst, img).unwrap();
+    i420_buf
 }
 
 // Temporary slop geometry:
