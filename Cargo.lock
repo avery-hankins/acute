@@ -137,6 +137,8 @@ dependencies = [
  "libwebrtc",
  "log",
  "nokhwa",
+ "serde",
+ "serde_json",
  "tokio",
  "yuv",
 ]

@@ -1,19 +1,29 @@
 use futures::StreamExt;
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+use libwebrtc::session_description::{SdpType, SessionDescription};
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::video_source::native::NativeVideoSource;
-use libwebrtc::{
-    data_channel::{DataChannel, DataChannelInit},
-    ice_candidate::IceCandidate,
-    peer_connection_factory::RtcConfiguration,
-};
+use libwebrtc::{ice_candidate::IceCandidate, peer_connection_factory::RtcConfiguration};
 use libwebrtc::{peer_connection::*, peer_connection_factory::*};
 use nokhwa::utils::CameraFormat;
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio;
 use tokio::sync::mpsc;
+
+#[derive(Serialize, Deserialize)]
+struct ConnectionInvitation {
+    sdp: String,
+    candidates: Vec<Candidate>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Candidate {
+    mid: String,
+    mline_index: i32,
+    candidate: String,
+}
 
 #[tokio::main]
 async fn main() {
@@ -41,30 +51,32 @@ async fn main() {
     config.ice_transport_type = IceTransportsType::All;
     config.enable_sctp_snap = false;
 
-    let bob = factory.create_peer_connection(config.clone()).unwrap();
-    let alice = factory.create_peer_connection(config.clone()).unwrap();
+    let peer_connection = factory.create_peer_connection(config.clone()).unwrap();
 
-    let (bob_ice_tx, mut bob_ice_rx) = mpsc::unbounded_channel::<IceCandidate>();
-    let (alice_ice_tx, mut alice_ice_rx) = mpsc::unbounded_channel::<IceCandidate>();
-    let (alice_dc_tx, mut alice_dc_rx) = mpsc::unbounded_channel::<DataChannel>();
+    let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<IceCandidate>();
+    let (ice_done_tx, ice_done_rx) = tokio::sync::oneshot::channel();
+    let mut ice_done_tx = Some(ice_done_tx);
 
-    bob.on_ice_candidate(Some(Box::new(move |candidate| {
-        bob_ice_tx.send(candidate).unwrap();
+    peer_connection.on_ice_candidate(Some(Box::new(move |candidate| {
+        ice_tx.send(candidate).unwrap();
     })));
 
-    alice.on_ice_candidate(Some(Box::new(move |candidate| {
-        alice_ice_tx.send(candidate).unwrap();
+    peer_connection.on_ice_gathering_state_change(Some(Box::new(move |state| {
+        if state == IceGatheringState::Complete {
+            // trick to prove to compiler that there's only one send over channel
+            if let Some(tx) = ice_done_tx.take() {
+                tx.send(()).unwrap();
+            }
+        }
     })));
 
-    alice.on_data_channel(Some(Box::new(move |dc| {
-        alice_dc_tx.send(dc).unwrap();
+    peer_connection.on_connection_state_change(Some(Box::new(move |state| {
+        if state == PeerConnectionState::Connected {
+            println!("Connected!");
+        }
     })));
 
-    let bob_dc = bob
-        .create_data_channel("test_dc", DataChannelInit::default())
-        .unwrap();
-
-    let bob_video_source = NativeVideoSource::new(
+    let video_source = NativeVideoSource::new(
         VideoResolution {
             width: 640,
             height: 480,
@@ -72,114 +84,145 @@ async fn main() {
         false,
     );
 
-    // clone is required, we push frames to original source
-    let bob_video_track = libwebrtc::media_stream_track::MediaStreamTrack::Video(
-        factory.create_video_track("label TODO", bob_video_source.clone()),
+    // clone is required. we push frames to original video_source
+    let video_track = libwebrtc::media_stream_track::MediaStreamTrack::Video(
+        factory.create_video_track("webcam", video_source.clone()),
     );
-    bob.add_track(bob_video_track, &["0"]).unwrap();
+    peer_connection.add_track(video_track, &["0"]).unwrap();
 
     let rt = tokio::runtime::Handle::current();
-    let mut bob_frame_counter = 0;
-    alice.on_track(Some(Box::new(move |event| {
-        println!("alice received track");
+    let mut frame_counter = 0;
+    peer_connection.on_track(Some(Box::new(move |event| {
+        println!("received track");
         if let libwebrtc::media_stream_track::MediaStreamTrack::Video(track) = event.track {
             rt.spawn(async move {
                 let mut stream = libwebrtc::video_stream::native::NativeVideoStream::new(track);
                 while let Some(frame) = stream.next().await {
                     println!(
-                        "alice received frame {}x{}, {}",
+                        "received frame {}x{}, {}",
                         frame.buffer.width(),
                         frame.buffer.height(),
-                        bob_frame_counter
+                        frame_counter
                     );
-                    bob_frame_counter += 1;
+                    frame_counter += 1;
                 }
             });
         }
     })));
 
-    let offer = bob
-        .create_offer(OfferOptions {
-            offer_to_receive_video: Some(true),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    println!("Bob offer: {:?}", offer);
-    bob.set_local_description(offer.clone()).await.unwrap();
-    alice.set_remote_description(offer).await.unwrap();
-
-    let alice_video_source = NativeVideoSource::new(
-        VideoResolution {
-            width: 640,
-            height: 480,
-        },
-        false,
-    );
-
-    let alice_video_track = libwebrtc::media_stream_track::MediaStreamTrack::Video(
-        factory.create_video_track("label TODO", alice_video_source.clone()),
-    );
-    alice.add_track(alice_video_track, &["0"]).unwrap();
-
-    let mut alice_frame_counter = 0;
-    let rt2 = tokio::runtime::Handle::current();
-    bob.on_track(Some(Box::new(move |event| {
-        println!("bob received track");
-        if let libwebrtc::media_stream_track::MediaStreamTrack::Video(track) = event.track {
-            rt2.spawn(async move {
-                let mut stream = libwebrtc::video_stream::native::NativeVideoStream::new(track);
-                while let Some(frame) = stream.next().await {
-                    println!(
-                        "bob received frame {}x{}, {}",
-                        frame.buffer.width(),
-                        frame.buffer.height(),
-                        alice_frame_counter
-                    );
-                    alice_frame_counter += 1;
-                }
-            });
-        }
-    })));
-
-    let answer = alice.create_answer(AnswerOptions::default()).await.unwrap();
-    println!("Alice answer: {:?}", answer);
-    alice.set_local_description(answer.clone()).await.unwrap();
-    bob.set_remote_description(answer).await.unwrap();
-
-    let bob_ice = bob_ice_rx.recv().await.unwrap();
-    let alice_ice = alice_ice_rx.recv().await.unwrap();
-
-    bob.add_ice_candidate(alice_ice).await.unwrap();
-    alice.add_ice_candidate(bob_ice).await.unwrap();
-
-    let (data_tx, mut data_rx) = mpsc::unbounded_channel::<String>();
-    let alice_dc = alice_dc_rx.recv().await.unwrap();
-    alice_dc.on_message(Some(Box::new(move |buffer| {
-        data_tx
-            .send(String::from_utf8_lossy(buffer.data).to_string())
+    println!("Initiating (i) or receiving (r)?");
+    let mut buf = String::new();
+    std::io::stdin().read_line(&mut buf).unwrap();
+    let answer = buf.trim();
+    if answer == "i" {
+        let offer = peer_connection
+            .create_offer(OfferOptions {
+                offer_to_receive_video: Some(true),
+                ..Default::default()
+            })
+            .await
             .unwrap();
-    })));
 
-    println!("Bob sent: 'This is a test'");
-    bob_dc.send(b"This is a test", true).unwrap();
-    assert_eq!(data_rx.recv().await.unwrap(), "This is a test");
-    println!("Alice received: 'This is a test'");
+        peer_connection
+            .set_local_description(offer.clone())
+            .await
+            .unwrap();
 
-    for _ in 0..1_000 {
-        bob_video_source.capture_frame(&libwebrtc::video_frame::VideoFrame::new(
-            libwebrtc::video_frame::VideoRotation::VideoRotation0,
-            libwebrtc::video_frame::I420Buffer::new_black(640, 480),
-        ));
-        alice_video_source.capture_frame(&libwebrtc::video_frame::VideoFrame::new(
-            libwebrtc::video_frame::VideoRotation::VideoRotation0,
-            libwebrtc::video_frame::I420Buffer::new_black(640, 480),
-        ));
-        thread::sleep(Duration::from_millis(1));
+        ice_done_rx.await.unwrap();
+        let mut ice_candidates = Vec::new();
+
+        while let Ok(candidate) = ice_rx.try_recv() {
+            ice_candidates.push(candidate);
+        }
+
+        let offer = ConnectionInvitation {
+            sdp: offer.to_string(),
+            candidates: ice_candidates
+                .iter()
+                .map(|c| Candidate {
+                    mid: c.sdp_mid(),
+                    mline_index: c.sdp_mline_index(),
+                    candidate: c.candidate(),
+                })
+                .collect(),
+        };
+        println!("Your offer: {}", serde_json::to_string(&offer).unwrap());
+
+        println!("Enter the name of the file with the other user's answer.");
+        buf.clear();
+        std::io::stdin().read_line(&mut buf).unwrap();
+        let ser_ans = std::fs::read_to_string(buf.trim()).unwrap();
+        let answer: ConnectionInvitation = serde_json::from_str(&ser_ans).unwrap();
+        let sdp = SessionDescription::parse(&answer.sdp, SdpType::Answer).unwrap();
+
+        peer_connection.set_remote_description(sdp).await.unwrap();
+
+        for candidate in answer.candidates {
+            let ice =
+                IceCandidate::parse(&candidate.mid, candidate.mline_index, &candidate.candidate)
+                    .unwrap();
+
+            peer_connection.add_ice_candidate(ice).await.unwrap();
+        }
+    } else if answer == "r" {
+        println!("Enter the name of the file with the other user's offer.");
+        buf.clear();
+        std::io::stdin().read_line(&mut buf).unwrap();
+        let ser_off = std::fs::read_to_string(buf.trim()).unwrap();
+        let offer: ConnectionInvitation = serde_json::from_str(&ser_off).unwrap();
+        let sdp = SessionDescription::parse(&offer.sdp, SdpType::Offer).unwrap();
+
+        peer_connection.set_remote_description(sdp).await.unwrap();
+
+        for candidate in offer.candidates {
+            let ice =
+                IceCandidate::parse(&candidate.mid, candidate.mline_index, &candidate.candidate)
+                    .unwrap();
+
+            peer_connection.add_ice_candidate(ice).await.unwrap();
+        }
+
+        let answer = peer_connection
+            .create_answer(AnswerOptions::default())
+            .await
+            .unwrap();
+        peer_connection
+            .set_local_description(answer.clone())
+            .await
+            .unwrap();
+
+        ice_done_rx.await.unwrap();
+        let mut ice_candidates = Vec::new();
+
+        while let Ok(candidate) = ice_rx.try_recv() {
+            ice_candidates.push(candidate);
+        }
+
+        let answer = ConnectionInvitation {
+            sdp: answer.to_string(),
+            candidates: ice_candidates
+                .iter()
+                .map(|c| Candidate {
+                    mid: c.sdp_mid(),
+                    mline_index: c.sdp_mline_index(),
+                    candidate: c.candidate(),
+                })
+                .collect(),
+        };
+
+        println!("Your answer: {}", serde_json::to_string(&answer).unwrap());
+    } else {
+        std::process::exit(0);
     }
 
-    alice.close();
-    bob.close();
+    for _ in 0..1_000 {
+        video_source.capture_frame(&libwebrtc::video_frame::VideoFrame::new(
+            libwebrtc::video_frame::VideoRotation::VideoRotation0,
+            libwebrtc::video_frame::I420Buffer::new_black(640, 480),
+        ));
+    }
+
+    peer_connection.close();
 
     eframe::run_native("Acute", options, Box::new(|cc| Ok(Box::new(App::new(cc))))).unwrap();
 }
