@@ -1,0 +1,21 @@
+[package]
+name = "acute"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.38.1", features = ["glow", "default_fonts"] }
+egui-wgpu = "0.38.1"
+env_logger = "0.11.13"
+futures = "0.3.34"
+libwebrtc = "0.5.1"
+log = "0.4.35"
+tokio = { version = "1.54.2", features = ["full"] }
+yuv = "0.8.23"
+
+[dependencies.nokhwa]
+version = "0.10"
+features = ["input-native", "output-threaded"]
+
+[profile.dev.package."*"]
+opt-level = 3
