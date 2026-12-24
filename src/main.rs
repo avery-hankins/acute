@@ -173,7 +173,10 @@ impl App {
         let factory = PeerConnectionFactory::default();
 
         // WebRTC audio stuff
-        factory.acquire_platform_adm();
+        assert!(
+            factory.acquire_platform_adm(),
+            "Failed to initialize audio devices."
+        );
         factory.set_adm_playout_enabled(true);
         factory.set_adm_recording_enabled(true);
         // TODO figure out WebRTC noise cancellation,
