@@ -66,6 +66,7 @@ struct App {
     fill_color: AppColor,
 
     _camera: nokhwa::CallbackCamera,
+    _factory: PeerConnectionFactory, // stored to keep audio stream stuff alive
     _peer_connection: PeerConnection,
 }
 
@@ -171,6 +172,13 @@ impl App {
 
         let factory = PeerConnectionFactory::default();
 
+        // WebRTC audio stuff
+        factory.acquire_platform_adm();
+        factory.set_adm_playout_enabled(true);
+        factory.set_adm_recording_enabled(true);
+        // TODO figure out WebRTC noise cancellation,
+        // automatic gain adjustments.
+
         let mut config = RtcConfiguration::default();
         config.ice_servers = vec![IceServer {
             urls: vec!["stun:stun1.l.google.com:19302".to_string()],
@@ -211,6 +219,11 @@ impl App {
             factory.create_video_track("webcam", video_source.clone()),
         );
         peer_connection.add_track(video_track, &["0"]).unwrap();
+
+        let audio_track = libwebrtc::media_stream_track::MediaStreamTrack::Audio(
+            factory.create_device_audio_track("microphone"),
+        );
+        peer_connection.add_track(audio_track, &["0"]).unwrap();
 
         let rt = tokio::runtime::Handle::current();
         let latest_frame = Arc::new(Mutex::new(None));
@@ -370,6 +383,7 @@ impl App {
         App {
             _camera: camera,
             _peer_connection: peer_connection,
+            _factory: factory,
             camera_res: res,
             texture,
             texture_id,
@@ -463,6 +477,13 @@ impl eframe::App for App {
                 AppColor::Purple => AppColor::Pink,
             }
         }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self._peer_connection.close();
+        self._factory.release_platform_adm();
     }
 }
 
