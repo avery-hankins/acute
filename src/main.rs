@@ -278,6 +278,7 @@ impl App {
             let offer = peer_connection
                 .create_offer(OfferOptions {
                     offer_to_receive_video: Some(true),
+                    offer_to_receive_audio: Some(true),
                     ..Default::default()
                 })
                 .await
