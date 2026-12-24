@@ -1,4 +1,5 @@
 use futures::StreamExt;
+use libwebrtc::data_channel::{DataChannel, DataChannelInit};
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use libwebrtc::video_frame::VideoFormatType;
@@ -63,13 +64,25 @@ struct App {
     latest_frame: Arc<Mutex<Option<Vec<u8>>>>,
 
     shape: AppShape,
-    fill_color: AppColor,
+    color: AppColor,
+    peer_shape: AppShape,
+    peer_color: AppColor,
+
+    ui_data_channel: DataChannel,
+    ui_event_receiver: mpsc::UnboundedReceiver<UIEvent>,
 
     _camera: nokhwa::CallbackCamera,
     _factory: PeerConnectionFactory, // stored to keep audio stream stuff alive
     _peer_connection: PeerConnection,
 }
 
+#[derive(Serialize, Deserialize)]
+enum UIEvent {
+    ShapeChange(AppShape),
+    ColorChange(AppColor),
+}
+
+#[derive(Serialize, Deserialize, Copy, Clone)]
 enum AppShape {
     Heart,
     Star,
@@ -77,6 +90,7 @@ enum AppShape {
     Rect,
 }
 
+#[derive(Serialize, Deserialize, Copy, Clone)]
 enum AppColor {
     Pink,
     Yellow,
@@ -243,6 +257,12 @@ impl App {
             }
         })));
 
+        let (dc_tx, mut dc_rx) = mpsc::unbounded_channel::<DataChannel>();
+
+        peer_connection.on_data_channel(Some(Box::new(move |dc| {
+            dc_tx.send(dc).unwrap();
+        })));
+
         // clone is required. we push frames to original video_source
         let video_track = libwebrtc::media_stream_track::MediaStreamTrack::Video(
             factory.create_video_track("webcam", video_source.clone()),
@@ -300,7 +320,13 @@ impl App {
         let mut buf = String::new();
         std::io::stdin().read_line(&mut buf).unwrap();
         let answer = buf.trim();
-        if answer == "i" {
+
+        // need UI state data channel to exist (but hold different values) in both branches
+        let ui_data_channel = if answer == "i" {
+            let dc = peer_connection
+                .create_data_channel("ui-state", DataChannelInit::default())
+                .unwrap();
+
             let offer = peer_connection
                 .create_offer(OfferOptions {
                     offer_to_receive_video: Some(true),
@@ -354,6 +380,8 @@ impl App {
 
                 peer_connection.add_ice_candidate(ice).await.unwrap();
             }
+
+            dc
         } else if answer == "r" {
             println!("Enter the name of the file with the other user's offer.");
             buf.clear();
@@ -404,9 +432,21 @@ impl App {
             };
 
             println!("Your answer: {}", serde_json::to_string(&answer).unwrap());
+
+            dc_rx.recv().await.unwrap()
         } else {
             std::process::exit(0);
-        }
+        };
+
+        let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UIEvent>();
+        let ctx = cc.egui_ctx.clone();
+
+        ui_data_channel.on_message(Some(Box::new(move |buffer| {
+            if let Ok(event) = serde_json::from_slice(buffer.data) {
+                let _ = ui_tx.send(event);
+                ctx.request_repaint();
+            }
+        })));
 
         camera.open_stream().unwrap();
 
@@ -419,7 +459,11 @@ impl App {
             texture_id,
             latest_frame,
             shape: AppShape::Circle,
-            fill_color: AppColor::Pink,
+            color: AppColor::Pink,
+            peer_shape: AppShape::Circle,
+            peer_color: AppColor::Pink,
+            ui_data_channel,
+            ui_event_receiver: ui_rx,
         }
     }
 }
@@ -453,11 +497,18 @@ impl eframe::App for App {
                 },
             );
         }
+
+        while let Ok(event) = self.ui_event_receiver.try_recv() {
+            match event {
+                UIEvent::ShapeChange(shape) => self.peer_shape = shape,
+                UIEvent::ColorChange(color) => self.peer_color = color,
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let rect = ui.max_rect();
-        let (center, outline) = match self.shape {
+        let (center, outline) = match self.peer_shape {
             AppShape::Circle => circle(rect.shrink(MARGIN)),
             AppShape::Star => star(rect.shrink(MARGIN)),
             AppShape::Rect => rectangle(rect.shrink(MARGIN)),
@@ -472,7 +523,7 @@ impl eframe::App for App {
             .add(textured(center, &outline, self.texture_id, tex_size));
         ui.painter().add(Shape::closed_line(
             outline.clone(),
-            Stroke::new(MARGIN, self.fill_color.to_color()),
+            Stroke::new(MARGIN, self.peer_color.to_color()),
         ));
 
         let drag = ui.interact(rect, ui.scope_id().with("drag"), Sense::click_and_drag());
@@ -497,15 +548,19 @@ impl eframe::App for App {
                 AppShape::Star => AppShape::Rect,
                 AppShape::Rect => AppShape::Heart,
                 AppShape::Heart => AppShape::Circle,
-            }
+            };
+            let shape_event_data = serde_json::to_vec(&UIEvent::ShapeChange(self.shape)).unwrap();
+            self.ui_data_channel.send(&shape_event_data, false).unwrap();
         }
 
         if ui.ctx().input(|i| i.key_pressed(Key::Comma)) {
-            self.fill_color = match self.fill_color {
+            self.color = match self.color {
                 AppColor::Pink => AppColor::Yellow,
                 AppColor::Yellow => AppColor::Purple,
                 AppColor::Purple => AppColor::Pink,
-            }
+            };
+            let color_event_data = serde_json::to_vec(&UIEvent::ColorChange(self.color)).unwrap();
+            self.ui_data_channel.send(&color_event_data, false).unwrap();
         }
     }
 }
