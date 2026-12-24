@@ -534,7 +534,8 @@ impl eframe::App for App {
             }
         }
 
-        let button = Rect::from_center_size(center, vec2(90.0, 32.0));
+        let button_pos = center + vec2(0.0, -150.0);
+        let button = Rect::from_center_size(button_pos, vec2(90.0, 32.0));
         let close = ui.put(button, egui::Button::new("Close")).clicked();
 
         if close || ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
