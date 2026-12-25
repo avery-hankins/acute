@@ -110,37 +110,38 @@ impl App {
         );
 
         let camera_candidates = nokhwa::query(nokhwa::utils::ApiBackend::Auto).unwrap();
-        let mut camera = camera_candidates
+
+        println!("Camera list:");
+        camera_candidates
             .iter()
-            .find_map(|info| {
-                let capture_source = video_source.clone();
+            .enumerate()
+            .for_each(|(i, cand)| println!("{}. {}", i, cand.human_name()));
+        println!("Which camera do you want? (Select by number)");
 
-                let camera =
-                    nokhwa::CallbackCamera::new(info.index().clone(), requested, move |buffer| {
-                        let res = buffer.resolution();
-                        let yuv_image = yuv::YuvPackedImage {
-                            yuy: buffer.buffer(),
-                            yuy_stride: res.width() * 2,
-                            width: res.width(),
-                            height: res.height(),
-                        };
+        let mut buf = String::new();
+        std::io::stdin().read_line(&mut buf).unwrap();
+        let camera_choice: usize = buf.trim().parse().unwrap();
 
-                        let i420_buf = yuyv422_to_i420_buf(&yuv_image);
-                        capture_source.capture_frame(&VideoFrame::new(
-                            VideoRotation::VideoRotation0,
-                            i420_buf,
-                        ));
-                    });
+        let capture_source = video_source.clone();
 
-                match camera {
-                    Ok(camera) => Some(camera),
-                    Err(err) => {
-                        println!("{}: {err}", info.human_name());
-                        None
-                    }
-                }
-            })
-            .unwrap();
+        let mut camera = nokhwa::CallbackCamera::new(
+            camera_candidates[camera_choice].index().clone(),
+            requested,
+            move |buffer| {
+                let res = buffer.resolution();
+                let yuv_image = yuv::YuvPackedImage {
+                    yuy: buffer.buffer(),
+                    yuy_stride: res.width() * 2,
+                    width: res.width(),
+                    height: res.height(),
+                };
+
+                let i420_buf = yuyv422_to_i420_buf(&yuv_image);
+                capture_source
+                    .capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, i420_buf));
+            },
+        )
+        .unwrap();
 
         let res = camera.resolution().unwrap();
         let render_state = cc.wgpu_render_state.as_ref().unwrap();
@@ -177,6 +178,31 @@ impl App {
             factory.acquire_platform_adm(),
             "Failed to initialize audio devices."
         );
+
+        println!("Available Microphones:");
+        for i in 0..factory.recording_devices() {
+            println!("{}. {}", i, factory.recording_device_name(i as u16));
+        }
+
+        println!("Which microphone do you want? (Select by number)");
+
+        let mut buf = String::new();
+        std::io::stdin().read_line(&mut buf).unwrap();
+        let mic_choice: u16 = buf.trim().parse().unwrap();
+        factory.set_recording_device(mic_choice);
+
+        println!("Available Speakers:");
+        for i in 0..factory.playout_devices() {
+            println!("{}. {}", i, factory.playout_device_name(i as u16));
+        }
+
+        println!("Which speaker do you want? (Select by number)");
+
+        let mut buf = String::new();
+        std::io::stdin().read_line(&mut buf).unwrap();
+        let speaker_choice: u16 = buf.trim().parse().unwrap();
+        factory.set_playout_device(speaker_choice);
+
         factory.set_adm_playout_enabled(true);
         factory.set_adm_recording_enabled(true);
         // TODO figure out WebRTC noise cancellation,
