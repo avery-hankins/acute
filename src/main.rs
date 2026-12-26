@@ -3,6 +3,7 @@ use libwebrtc::data_channel::{DataChannel, DataChannelInit};
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use libwebrtc::video_frame::VideoFormatType;
+use libwebrtc::video_frame::native::VideoFrameBufferExt;
 use libwebrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
 use libwebrtc::video_source::VideoResolution;
 use libwebrtc::video_source::native::NativeVideoSource;
@@ -30,7 +31,7 @@ struct Candidate {
 fn main() {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([400.0, 370.0])
+            .with_inner_size([640.0, 480.0])
             .with_decorations(false)
             .with_transparent(true)
             .with_has_shadow(false)
@@ -58,10 +59,15 @@ use eframe::egui::{
 const MARGIN: f32 = 4.0;
 
 struct App {
+    client_texture: eframe::wgpu::Texture,
+    client_texture_id: egui::TextureId,
+    client_latest_frame: Arc<Mutex<Option<Vec<u8>>>>,
+
     camera_res: nokhwa::utils::Resolution,
-    texture: eframe::wgpu::Texture,
-    texture_id: egui::TextureId,
-    latest_frame: Arc<Mutex<Option<Vec<u8>>>>,
+
+    peer_texture: eframe::wgpu::Texture,
+    peer_texture_id: egui::TextureId,
+    peer_latest_frame: Arc<Mutex<Option<Vec<u8>>>>,
 
     shape: AppShape,
     color: AppColor,
@@ -137,6 +143,9 @@ impl App {
         let camera_choice: usize = buf.trim().parse().unwrap();
 
         let capture_source = video_source.clone();
+        let client_latest_frame = Arc::new(Mutex::new(None));
+        let ctx = cc.egui_ctx.clone();
+        let local_frame = client_latest_frame.clone();
 
         let mut camera = nokhwa::CallbackCamera::new(
             camera_candidates[camera_choice].index().clone(),
@@ -151,8 +160,23 @@ impl App {
                 };
 
                 let i420_buf = yuyv422_to_i420_buf(&yuv_image);
-                capture_source
-                    .capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, i420_buf));
+                let webcam_frame = VideoFrame::new(VideoRotation::VideoRotation0, i420_buf);
+                capture_source.capture_frame(&webcam_frame);
+
+                let w = webcam_frame.buffer.as_ref().width();
+                let h = webcam_frame.buffer.as_ref().height();
+                let mut rgba_buf = vec![0; (w * h * 4) as usize];
+
+                webcam_frame.buffer.to_argb(
+                    VideoFormatType::ABGR,
+                    &mut rgba_buf,
+                    w * 4,
+                    w as i32,
+                    h as i32,
+                );
+
+                *local_frame.lock().unwrap() = Some(rgba_buf);
+                ctx.request_repaint(); // wake egui for next frame
             },
         )
         .unwrap();
@@ -160,26 +184,36 @@ impl App {
         let res = camera.resolution().unwrap();
         let render_state = cc.wgpu_render_state.as_ref().unwrap();
 
-        let texture = render_state
-            .device
-            .create_texture(&eframe::wgpu::TextureDescriptor {
-                label: Some("webcam_texture"),
-                size: eframe::wgpu::Extent3d {
-                    width: res.width(),
-                    height: res.height(),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: eframe::wgpu::TextureDimension::D2,
-                format: eframe::wgpu::TextureFormat::Rgba8Unorm,
-                usage: eframe::wgpu::TextureUsages::TEXTURE_BINDING
-                    | eframe::wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
+        let texture_descriptor = |label| eframe::wgpu::TextureDescriptor {
+            label: Some(label),
+            size: eframe::wgpu::Extent3d {
+                width: res.width(),
+                height: res.height(),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: eframe::wgpu::TextureDimension::D2,
+            format: eframe::wgpu::TextureFormat::Rgba8Unorm,
+            usage: eframe::wgpu::TextureUsages::TEXTURE_BINDING
+                | eframe::wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        };
 
-        let view = texture.create_view(&eframe::wgpu::TextureViewDescriptor::default());
-        let texture_id = render_state.renderer.write().register_native_texture(
+        let peer_descriptor = texture_descriptor("peer_webcam_texture");
+        let client_descriptor = texture_descriptor("client_webcam_texture");
+
+        let peer_texture = render_state.device.create_texture(&peer_descriptor);
+        let view = peer_texture.create_view(&eframe::wgpu::TextureViewDescriptor::default());
+        let peer_texture_id = render_state.renderer.write().register_native_texture(
+            &render_state.device,
+            &view,
+            eframe::wgpu::FilterMode::Linear,
+        );
+
+        let client_texture = render_state.device.create_texture(&client_descriptor);
+        let view = client_texture.create_view(&eframe::wgpu::TextureViewDescriptor::default());
+        let client_texture_id = render_state.renderer.write().register_native_texture(
             &render_state.device,
             &view,
             eframe::wgpu::FilterMode::Linear,
@@ -275,9 +309,9 @@ impl App {
         peer_connection.add_track(audio_track, &["0"]).unwrap();
 
         let rt = tokio::runtime::Handle::current();
-        let latest_frame = Arc::new(Mutex::new(None));
+        let peer_latest_frame = Arc::new(Mutex::new(None));
         let ctx = cc.egui_ctx.clone();
-        let remote_frame = latest_frame.clone();
+        let remote_frame = peer_latest_frame.clone();
 
         peer_connection.on_track(Some(Box::new(move |event| {
             println!("received track");
@@ -455,13 +489,20 @@ impl App {
             _peer_connection: peer_connection,
             _factory: factory,
             camera_res: res,
-            texture,
-            texture_id,
-            latest_frame,
+
+            client_texture,
+            client_texture_id,
+            client_latest_frame,
+
+            peer_texture,
+            peer_texture_id,
+            peer_latest_frame,
+
             shape: AppShape::Circle,
             color: AppColor::Pink,
             peer_shape: AppShape::Circle,
             peer_color: AppColor::Pink,
+
             ui_data_channel,
             ui_event_receiver: ui_rx,
         }
@@ -475,11 +516,35 @@ impl eframe::App for App {
 
     fn logic(&mut self, _ctx: &egui::Context, frame: &mut eframe::Frame) {
         let res = self.camera_res;
-        let next_frame = self.latest_frame.lock().unwrap().take();
-        if let Some(frame_data) = next_frame {
+
+        let peer_next_frame = self.peer_latest_frame.lock().unwrap().take();
+        if let Some(frame_data) = peer_next_frame {
             frame.wgpu_render_state().unwrap().queue.write_texture(
                 eframe::wgpu::TexelCopyTextureInfo {
-                    texture: &self.texture,
+                    texture: &self.peer_texture,
+                    mip_level: 0,
+                    origin: eframe::wgpu::Origin3d::ZERO,
+                    aspect: eframe::wgpu::TextureAspect::All,
+                },
+                &frame_data,
+                eframe::wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * res.width()),
+                    rows_per_image: Some(res.height()),
+                },
+                eframe::wgpu::Extent3d {
+                    width: res.width(),
+                    height: res.height(),
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        let client_next_frame = self.client_latest_frame.lock().unwrap().take();
+        if let Some(frame_data) = client_next_frame {
+            frame.wgpu_render_state().unwrap().queue.write_texture(
+                eframe::wgpu::TexelCopyTextureInfo {
+                    texture: &self.client_texture,
                     mip_level: 0,
                     origin: eframe::wgpu::Origin3d::ZERO,
                     aspect: eframe::wgpu::TextureAspect::All,
@@ -508,33 +573,56 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let rect = ui.max_rect();
-        let (center, outline) = match self.peer_shape {
+        let (peer_center, peer_outline) = match self.peer_shape {
             AppShape::Circle => circle(rect.shrink(MARGIN)),
             AppShape::Star => star(rect.shrink(MARGIN)),
             AppShape::Rect => rectangle(rect.shrink(MARGIN)),
             AppShape::Heart => heart(rect.shrink(MARGIN)),
         };
 
+        let (client_center, client_outline) = match self.shape {
+            AppShape::Circle => circle(rect.shrink(MARGIN) / 2.0),
+            AppShape::Star => star(rect.shrink(MARGIN) / 2.0),
+            AppShape::Rect => rectangle(rect.shrink(MARGIN) / 2.0),
+            AppShape::Heart => heart(rect.shrink(MARGIN) / 2.0),
+        };
+
         let tex_size = vec2(
             self.camera_res.width() as f32,
             self.camera_res.height() as f32,
         );
-        ui.painter()
-            .add(textured(center, &outline, self.texture_id, tex_size));
+
+        ui.painter().add(textured(
+            peer_center,
+            &peer_outline,
+            self.peer_texture_id,
+            tex_size,
+        ));
         ui.painter().add(Shape::closed_line(
-            outline.clone(),
+            peer_outline.clone(),
             Stroke::new(MARGIN, self.peer_color.to_color()),
+        ));
+
+        ui.painter().add(textured(
+            client_center,
+            &client_outline,
+            self.client_texture_id,
+            tex_size,
+        ));
+        ui.painter().add(Shape::closed_line(
+            client_outline.clone(),
+            Stroke::new(MARGIN, self.color.to_color()),
         ));
 
         let drag = ui.interact(rect, ui.scope_id().with("drag"), Sense::click_and_drag());
         if drag.drag_started_by(PointerButton::Primary) {
             let origin = ui.ctx().input(|i| i.pointer.press_origin());
-            if origin.is_some_and(|p| contains(&outline, p)) {
+            if origin.is_some_and(|p| contains(&peer_outline, p)) {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             }
         }
 
-        let button_pos = center + vec2(0.0, -150.0);
+        let button_pos = peer_center + vec2(0.0, -150.0);
         let button = Rect::from_center_size(button_pos, vec2(90.0, 32.0));
         let close = ui.put(button, egui::Button::new("Close")).clicked();
 
