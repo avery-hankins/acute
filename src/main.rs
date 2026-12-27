@@ -1,14 +1,17 @@
+use libwebrtc::{
+    data_channel::{DataChannel, DataChannelInit},
+    ice_candidate::IceCandidate,
+    peer_connection::*,
+    peer_connection_factory::native::PeerConnectionFactoryExt,
+    peer_connection_factory::*,
+    session_description::{SdpType, SessionDescription},
+    video_frame::{
+        I420Buffer, VideoFormatType, VideoFrame, VideoRotation, native::VideoFrameBufferExt,
+    },
+    video_source::{VideoResolution, native::NativeVideoSource},
+};
+
 use futures::StreamExt;
-use libwebrtc::data_channel::{DataChannel, DataChannelInit};
-use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
-use libwebrtc::session_description::{SdpType, SessionDescription};
-use libwebrtc::video_frame::VideoFormatType;
-use libwebrtc::video_frame::native::VideoFrameBufferExt;
-use libwebrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
-use libwebrtc::video_source::VideoResolution;
-use libwebrtc::video_source::native::NativeVideoSource;
-use libwebrtc::{ice_candidate::IceCandidate, peer_connection_factory::RtcConfiguration};
-use libwebrtc::{peer_connection::*, peer_connection_factory::*};
 use nokhwa::utils::CameraFormat;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -106,7 +109,7 @@ enum AppColor {
 }
 
 impl AppColor {
-    fn to_color(&self) -> Color32 {
+    fn to_color(self) -> Color32 {
         match self {
             AppColor::Pink => Color32::from_rgb(255, 99, 197),
             AppColor::Yellow => Color32::from_rgb(254, 234, 131),
