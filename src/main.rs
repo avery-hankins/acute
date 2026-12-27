@@ -35,7 +35,8 @@ fn main() {
             .with_decorations(false)
             .with_transparent(true)
             .with_has_shadow(false)
-            .with_resizable(false),
+            .with_resizable(false)
+            .with_always_on_top(),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
@@ -86,6 +87,7 @@ struct App {
 enum UIEvent {
     ShapeChange(AppShape),
     ColorChange(AppColor),
+    StopCall,
 }
 
 #[derive(Serialize, Deserialize, Copy, Clone)]
@@ -320,17 +322,8 @@ impl App {
                 let ctx = ctx.clone();
 
                 rt.spawn(async move {
-                    let mut frame_counter = 0;
                     let mut stream = libwebrtc::video_stream::native::NativeVideoStream::new(track);
                     while let Some(frame) = stream.next().await {
-                        println!(
-                            "received frame {}x{}, {}",
-                            frame.buffer.width(),
-                            frame.buffer.height(),
-                            frame_counter
-                        );
-                        frame_counter += 1;
-
                         let w = frame.buffer.width();
                         let h = frame.buffer.height();
                         let mut rgba_buf = vec![0; (w * h * 4) as usize];
@@ -567,6 +560,10 @@ impl eframe::App for App {
             match event {
                 UIEvent::ShapeChange(shape) => self.peer_shape = shape,
                 UIEvent::ColorChange(color) => self.peer_color = color,
+                UIEvent::StopCall => {
+                    println!("Call disconnected! Stopping...");
+                    std::process::exit(0);
+                }
             }
         }
     }
@@ -627,6 +624,9 @@ impl eframe::App for App {
         let close = ui.put(button, egui::Button::new("Close")).clicked();
 
         if close || ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+            self.ui_data_channel
+                .send(&serde_json::to_vec(&UIEvent::StopCall).unwrap(), false)
+                .unwrap();
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
 
