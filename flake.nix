@@ -8,7 +8,7 @@
       pkgs = nixpkgs.legacyPackages.aarch64-darwin;
     in {
       devShells.aarch64-darwin.default = pkgs.mkShellNoCC {
-        packages = [ pkgs.cargo pkgs.rustc pkgs.clippy pkgs.rustfmt ];
+        packages = [ pkgs.cargo pkgs.rustc pkgs.clippy pkgs.rustfmt pkgs.rust-analyzer ];
       };
       packages.aarch64-darwin.default = pkgs.callPackage ./package.nix { };
     };

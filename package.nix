@@ -15,7 +15,7 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [
       ./Cargo.toml
       ./Cargo.lock
-      ./src
+      ./crates
     ];
   };
   env.LK_CUSTOM_WEBRTC = webrtc;
