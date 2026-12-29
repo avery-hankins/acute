@@ -211,7 +211,7 @@ async fn handle_message(
                 &room.creator
             };
 
-            let response = ServerMessage::Relay(message);
+            let response = ServerMessage::Relaying(message);
             let res = other_peer.send(response);
 
             if res.is_err() {

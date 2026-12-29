@@ -25,12 +25,30 @@ pub enum ServerMessage {
     RoomClosed,
     RoomJoined,
     PeerJoined,
-    Relay(String),
+    Relaying(String),
     Error(ServerError),
+}
+
+impl From<ServerMessage> for Message {
+    fn from(sm: ServerMessage) -> Self {
+        Message::Text(serde_json::to_string(&sm).unwrap().into())
+    }
 }
 
 impl From<&ServerMessage> for Message {
     fn from(sm: &ServerMessage) -> Self {
         Message::Text(serde_json::to_string(sm).unwrap().into())
+    }
+}
+
+impl From<ClientMessage> for Message {
+    fn from(cm: ClientMessage) -> Self {
+        Message::Text(serde_json::to_string(&cm).unwrap().into())
+    }
+}
+
+impl From<&ClientMessage> for Message {
+    fn from(cm: &ClientMessage) -> Self {
+        Message::Text(serde_json::to_string(cm).unwrap().into())
     }
 }

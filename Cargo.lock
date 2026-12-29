@@ -130,6 +130,7 @@ dependencies = [
 name = "acute-app"
 version = "0.1.0"
 dependencies = [
+ "acute-core",
  "eframe",
  "egui-wgpu",
  "env_logger",
@@ -139,6 +140,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "yuv",
 ]
 

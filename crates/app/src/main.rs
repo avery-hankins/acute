@@ -4,17 +4,21 @@ use libwebrtc::{
     video_frame::native::VideoFrameBufferExt, video_source::native::NativeVideoSource,
 };
 
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use nokhwa::utils::CameraFormat;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
 use yuv::{BufferStoreMut, YuvPackedImage, YuvPlanarImageMut, yuyv422_to_yuv420};
 
+use acute_core::ServerMessage::*;
+use acute_core::{ClientMessage::*, ServerMessage};
+
 #[derive(Serialize, Deserialize)]
-struct ConnectionInvitation {
-    sdp: String,
-    candidates: Vec<Candidate>,
+enum PeerMessage {
+    Description { sdp: String, is_answer: bool },
+    Candidate(Candidate),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -22,6 +26,18 @@ struct Candidate {
     mid: String,
     mline_index: i32,
     candidate: String,
+}
+
+/// Roles for the WebRTC perfect negotiation pattern.
+/// For more information, see:
+/// https://developer.mozilla.org/en-US/docs/Web/API/WebRTC_API/Perfect_negotiation
+enum PeerRole {
+    /// A peer who may send out signalling offers, but drops their offer
+    /// if they receive an offer from the other peer.
+    Polite,
+    /// A peer who always ignores colliding offers. The impolite peer always
+    /// wins collisions.
+    Impolite,
 }
 
 fn main() {
@@ -217,6 +233,10 @@ impl App {
             eframe::wgpu::FilterMode::Linear,
         );
 
+        // connect to signalling server
+        // TODO dynamic address, pull from argv/env?
+        let (mut ws_stream, _response) = connect_async("ws://127.0.0.1:9001").await.unwrap();
+
         let factory = PeerConnectionFactory::default();
 
         // WebRTC audio stuff
@@ -266,33 +286,21 @@ impl App {
 
         let peer_connection = factory.create_peer_connection(config.clone()).unwrap();
 
+        let (neg_tx, mut neg_rx) = mpsc::unbounded_channel();
+        peer_connection.on_negotiation_needed(Some(Box::new(move |_event_id| {
+            neg_tx.send(()).unwrap();
+        })));
+
         let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<IceCandidate>();
-        let (ice_done_tx, ice_done_rx) = tokio::sync::oneshot::channel();
-        let mut ice_done_tx = Some(ice_done_tx);
 
         peer_connection.on_ice_candidate(Some(Box::new(move |candidate| {
             ice_tx.send(candidate).unwrap();
-        })));
-
-        peer_connection.on_ice_gathering_state_change(Some(Box::new(move |state| {
-            if state == IceGatheringState::Complete {
-                // trick to prove to compiler that there's only one send over this channel
-                if let Some(tx) = ice_done_tx.take() {
-                    tx.send(()).unwrap();
-                }
-            }
         })));
 
         peer_connection.on_connection_state_change(Some(Box::new(move |state| {
             if state == PeerConnectionState::Connected {
                 println!("Connected!");
             }
-        })));
-
-        let (dc_tx, mut dc_rx) = mpsc::unbounded_channel::<DataChannel>();
-
-        peer_connection.on_data_channel(Some(Box::new(move |dc| {
-            dc_tx.send(dc).unwrap();
         })));
 
         // clone is required. we push frames to original video_source
@@ -339,127 +347,36 @@ impl App {
             }
         })));
 
-        println!("Initiating (i) or receiving (r)?");
+        println!("Create (c) room or Join (j) room?");
         let mut buf = String::new();
         std::io::stdin().read_line(&mut buf).unwrap();
         let answer = buf.trim();
+        let room_choice = match answer {
+            "c" => CreateRoom,
+            "j" => {
+                println!("Enter room code:");
+                let mut buf = String::new();
+                std::io::stdin().read_line(&mut buf).unwrap();
+                let code = buf.trim();
 
-        // need UI state data channel to exist (but hold different values) in both branches
-        let ui_data_channel = if answer == "i" {
-            let dc = peer_connection
-                .create_data_channel("ui-state", DataChannelInit::default())
-                .unwrap();
-
-            let offer = peer_connection
-                .create_offer(OfferOptions {
-                    offer_to_receive_video: Some(true),
-                    offer_to_receive_audio: Some(true),
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-
-            peer_connection
-                .set_local_description(offer.clone())
-                .await
-                .unwrap();
-
-            ice_done_rx.await.unwrap();
-            let mut ice_candidates = Vec::new();
-
-            while let Ok(candidate) = ice_rx.try_recv() {
-                ice_candidates.push(candidate);
+                JoinRoom(code.to_string())
             }
-
-            let offer = ConnectionInvitation {
-                sdp: offer.to_string(),
-                candidates: ice_candidates
-                    .iter()
-                    .map(|c| Candidate {
-                        mid: c.sdp_mid(),
-                        mline_index: c.sdp_mline_index(),
-                        candidate: c.candidate(),
-                    })
-                    .collect(),
-            };
-            println!("Your offer: {}", serde_json::to_string(&offer).unwrap());
-
-            println!("Enter the name of the file with the other user's answer.");
-            buf.clear();
-            std::io::stdin().read_line(&mut buf).unwrap();
-            let ser_ans = std::fs::read_to_string(buf.trim()).unwrap();
-            let answer: ConnectionInvitation = serde_json::from_str(&ser_ans).unwrap();
-            let sdp = SessionDescription::parse(&answer.sdp, SdpType::Answer).unwrap();
-
-            peer_connection.set_remote_description(sdp).await.unwrap();
-
-            for candidate in answer.candidates {
-                let ice = IceCandidate::parse(
-                    &candidate.mid,
-                    candidate.mline_index,
-                    &candidate.candidate,
-                )
-                .unwrap();
-
-                peer_connection.add_ice_candidate(ice).await.unwrap();
+            _ => {
+                eprintln!("Incorrect option: {}, needed \"c\" or \"j\"", answer);
+                std::process::exit(1);
             }
-
-            dc
-        } else if answer == "r" {
-            println!("Enter the name of the file with the other user's offer.");
-            buf.clear();
-            std::io::stdin().read_line(&mut buf).unwrap();
-            let ser_off = std::fs::read_to_string(buf.trim()).unwrap();
-            let offer: ConnectionInvitation = serde_json::from_str(&ser_off).unwrap();
-            let sdp = SessionDescription::parse(&offer.sdp, SdpType::Offer).unwrap();
-
-            peer_connection.set_remote_description(sdp).await.unwrap();
-
-            for candidate in offer.candidates {
-                let ice = IceCandidate::parse(
-                    &candidate.mid,
-                    candidate.mline_index,
-                    &candidate.candidate,
-                )
-                .unwrap();
-
-                peer_connection.add_ice_candidate(ice).await.unwrap();
-            }
-
-            let answer = peer_connection
-                .create_answer(AnswerOptions::default())
-                .await
-                .unwrap();
-            peer_connection
-                .set_local_description(answer.clone())
-                .await
-                .unwrap();
-
-            ice_done_rx.await.unwrap();
-            let mut ice_candidates = Vec::new();
-
-            while let Ok(candidate) = ice_rx.try_recv() {
-                ice_candidates.push(candidate);
-            }
-
-            let answer = ConnectionInvitation {
-                sdp: answer.to_string(),
-                candidates: ice_candidates
-                    .iter()
-                    .map(|c| Candidate {
-                        mid: c.sdp_mid(),
-                        mline_index: c.sdp_mline_index(),
-                        candidate: c.candidate(),
-                    })
-                    .collect(),
-            };
-
-            println!("Your answer: {}", serde_json::to_string(&answer).unwrap());
-
-            dc_rx.recv().await.unwrap()
-        } else {
-            std::process::exit(0);
         };
+
+        let ui_data_channel = peer_connection
+            .create_data_channel(
+                "ui-state",
+                DataChannelInit {
+                    negotiated: true,
+                    id: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
         let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UIEvent>();
         let ctx = cc.egui_ctx.clone();
@@ -470,6 +387,121 @@ impl App {
                 ctx.request_repaint();
             }
         })));
+
+        let mut _peer_role = None;
+        let pc = peer_connection.clone();
+
+        tokio::spawn(async move {
+            ws_stream.send((&room_choice).into()).await.unwrap();
+
+            loop {
+                tokio::select! {
+                    Some(incoming) = ws_stream.next() => {
+                        let message = incoming.unwrap();
+                        if let Message::Text(text) = message {
+                            // assume ServerMessage
+                            let message = serde_json::from_str::<ServerMessage>(&text).unwrap();
+
+                            match message {
+                                RoomCreated(code) => {
+                                    println!("Your room code is: {}", code);
+                                },
+                                RoomJoined => {
+                                    println!("You've joined the room. Connecting...");
+                                    _peer_role = Some(PeerRole::Polite);
+
+                                },
+                                PeerJoined => {
+                                    println!("Peer has joined the room. Connecting...");
+                                    _peer_role = Some(PeerRole::Impolite);
+
+                                    let offer = pc
+                                        .create_offer(OfferOptions {
+                                            offer_to_receive_video: Some(true),
+                                            offer_to_receive_audio: Some(true),
+                                            ..Default::default()
+                                        })
+                                        .await
+                                        .unwrap();
+
+                                    pc
+                                        .set_local_description(offer.clone())
+                                        .await
+                                        .unwrap();
+
+                                    let message: PeerMessage = PeerMessage::Description{sdp: offer.to_string(), is_answer: false};
+                                    let message: String = serde_json::to_string(&message).unwrap();
+                                    ws_stream.send(Relay(message).into()).await.unwrap();
+                                },
+                                Relaying(string) => {
+                                    let message: PeerMessage = serde_json::from_str(&string).unwrap();
+
+                                    match message {
+                                        PeerMessage::Description{sdp, is_answer} => {
+                                            // received offer
+                                            let kind = match is_answer {
+                                                true => SdpType::Answer,
+                                                false => SdpType::Offer
+                                            };
+                                            let sdp = SessionDescription::parse(&sdp, kind).unwrap();
+                                            pc.set_remote_description(sdp).await.unwrap();
+
+                                            if !is_answer {
+                                                // need to reply with answer
+                                                let answer = pc
+                                                    .create_answer(AnswerOptions::default())
+                                                    .await
+                                                    .unwrap();
+                                                pc
+                                                    .set_local_description(answer.clone())
+                                                    .await
+                                                    .unwrap();
+
+                                                let message: PeerMessage = PeerMessage::Description{sdp: answer.to_string(), is_answer: true};
+                                                let message: String = serde_json::to_string(&message).unwrap();
+                                                ws_stream.send(Relay(message).into()).await.unwrap();
+                                            }
+                                        }
+                                        PeerMessage::Candidate(candidate) => {
+                                            let candidate = IceCandidate::parse(
+                                                &candidate.mid,
+                                                candidate.mline_index,
+                                                &candidate.candidate)
+                                            .unwrap();
+                                            pc.add_ice_candidate(candidate).await.unwrap();
+                                        }
+                                    }
+                                },
+                                RoomClosed => {
+                                    println!("Room closed!");
+                                    ws_stream.close(None).await.unwrap();
+                                    break;
+                                },
+                                Error(error) => {
+                                    eprintln!("Received server error: {:?}", error);
+                                }
+                            }
+                        }
+                    },
+                    Some(_) = neg_rx.recv() => {
+                        // perfect negotiation
+                    },
+                    Some(candidate) = ice_rx.recv() => {
+                        let candidate = Candidate {
+                            mid: candidate.sdp_mid(),
+                            mline_index: candidate.sdp_mline_index(),
+                            candidate: candidate.candidate(),
+                        };
+
+                        let message = PeerMessage::Candidate(candidate);
+                        let message = serde_json::to_string(&message).unwrap();
+                        let message = Relay(message);
+
+                        ws_stream.send(message.into()).await.unwrap();
+                    }
+                }
+            }
+        });
 
         camera.open_stream().unwrap();
 

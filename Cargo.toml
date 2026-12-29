@@ -4,9 +4,10 @@ resolver = "3"
 default-members = ["crates/app"]
 
 [workspace.dependencies]
+acute-core = { path = "crates/core" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-acute-core = { path = "crates/core" }
+tokio-tungstenite = "0.30.0"
 
 [profile.dev.package."*"]
 opt-level = 3
