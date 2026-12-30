@@ -7,6 +7,7 @@ use libwebrtc::{
 use futures::{SinkExt, StreamExt};
 use nokhwa::utils::CameraFormat;
 use serde::{Deserialize, Serialize};
+use std::env;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -234,8 +235,10 @@ impl App {
         );
 
         // connect to signalling server
-        // TODO dynamic address, pull from argv/env?
-        let (mut ws_stream, _response) = connect_async("ws://127.0.0.1:9001").await.unwrap();
+        let addr = env::args()
+            .nth(1)
+            .unwrap_or_else(|| "ws://127.0.0.1:9001".to_string());
+        let (mut ws_stream, _response) = connect_async(addr).await.unwrap();
 
         let factory = PeerConnectionFactory::default();
 
