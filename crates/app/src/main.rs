@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use yuv::{BufferStoreMut, YuvPackedImage, YuvPlanarImageMut, yuyv422_to_yuv420};
 
-use acute_core::ServerMessage::*;
 use acute_core::{ClientMessage::*, ServerMessage};
+use acute_core::{ServerMessage::*, ToMessage};
 
 #[derive(Serialize, Deserialize)]
 enum PeerMessage {
@@ -407,7 +407,7 @@ impl App {
         let pc = peer_connection.clone();
 
         tokio::spawn(async move {
-            ws_stream.send((&room_choice).into()).await.unwrap();
+            ws_stream.send(room_choice.to_message()).await.unwrap();
 
             loop {
                 tokio::select! {
@@ -461,7 +461,7 @@ impl App {
 
                                             if !is_answer {
                                                 let message = create_and_parse_answer(&pc).await;
-                                                ws_stream.send(Relay(message).into()).await.unwrap();
+                                                ws_stream.send(Relay(message).to_message()).await.unwrap();
                                             }
                                         }
                                         PeerMessage::Candidate(candidate) => {
@@ -506,7 +506,7 @@ impl App {
 
                             let message: PeerMessage = PeerMessage::Description{sdp: offer.to_string(), is_answer: false};
                             let message: String = serde_json::to_string(&message).unwrap();
-                            ws_stream.send(Relay(message).into()).await.unwrap();
+                            ws_stream.send(Relay(message).to_message()).await.unwrap();
                         }
                     },
                     Some(candidate) = ice_rx.recv() => {
@@ -520,7 +520,7 @@ impl App {
                         let message = serde_json::to_string(&message).unwrap();
                         let message = Relay(message);
 
-                        ws_stream.send(message.into()).await.unwrap();
+                        ws_stream.send(message.to_message()).await.unwrap();
                     }
                 }
             }

@@ -7,9 +7,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 
-use acute_core::ServerError::*;
 use acute_core::ServerMessage::*;
 use acute_core::{ClientMessage, ServerMessage};
+use acute_core::{ServerError::*, ToMessage};
 
 /// A "Room" for connecting two peers via a shared room code.
 struct Room {
@@ -85,7 +85,7 @@ async fn accept_connection(stream: TcpStream) {
                 }
             },
             Some(msg) = rx.recv() => {
-                let res = ws_stream.send((&msg).into()).await;
+                let res = ws_stream.send(msg.to_message()).await;
 
                 if msg == RoomClosed {
                     current_room = None;

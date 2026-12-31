@@ -29,26 +29,14 @@ pub enum ServerMessage {
     Error(ServerError),
 }
 
-impl From<ServerMessage> for Message {
-    fn from(sm: ServerMessage) -> Self {
-        Message::Text(serde_json::to_string(&sm).unwrap().into())
+pub trait ToMessage: Serialize {
+    fn to_message(&self) -> Message {
+        Message::Text(
+            serde_json::to_string(self)
+                .expect("Simple enum serialization like this should never fail.")
+                .into(),
+        )
     }
 }
-
-impl From<&ServerMessage> for Message {
-    fn from(sm: &ServerMessage) -> Self {
-        Message::Text(serde_json::to_string(sm).unwrap().into())
-    }
-}
-
-impl From<ClientMessage> for Message {
-    fn from(cm: ClientMessage) -> Self {
-        Message::Text(serde_json::to_string(&cm).unwrap().into())
-    }
-}
-
-impl From<&ClientMessage> for Message {
-    fn from(cm: &ClientMessage) -> Self {
-        Message::Text(serde_json::to_string(cm).unwrap().into())
-    }
-}
+impl ToMessage for ClientMessage {}
+impl ToMessage for ServerMessage {}
