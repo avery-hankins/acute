@@ -131,6 +131,7 @@ name = "acute-app"
 version = "0.1.0"
 dependencies = [
  "acute-core",
+ "anyhow",
  "eframe",
  "egui-wgpu",
  "env_logger",

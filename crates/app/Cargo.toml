@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 acute-core = { workspace = true }
+anyhow = "1.0.105"
 eframe = { version = "0.38.1", features = ["glow", "default_fonts"] }
 egui-wgpu = "0.38.1"
 env_logger = "0.11.13"
@@ -19,3 +20,6 @@ yuv = "0.8.23"
 [dependencies.nokhwa]
 version = "0.10"
 features = ["input-native", "output-threaded"]
+
+[lints]
+workspace = true

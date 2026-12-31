@@ -4,13 +4,16 @@ use libwebrtc::{
     video_frame::native::VideoFrameBufferExt, video_source::native::NativeVideoSource,
 };
 
+use anyhow::{Result, anyhow};
 use futures::{SinkExt, StreamExt};
+use nokhwa::Buffer;
 use nokhwa::utils::CameraFormat;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::sync::{Arc, Mutex};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use yuv::{BufferStoreMut, YuvPackedImage, YuvPlanarImageMut, yuyv422_to_yuv420};
 
 use acute_core::{ClientMessage::*, ServerMessage};
@@ -56,13 +59,23 @@ fn main() {
 
     let _ = env_logger::builder().try_init();
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    eframe::run_native(
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Couldn't acquire OS resources to create async runtime.");
+            eprintln!("{}", e);
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(e) = eframe::run_native(
         "Acute",
         options,
-        Box::new(|cc| Ok(Box::new(rt.block_on(App::new(cc))))),
-    )
-    .unwrap();
+        Box::new(|cc| Ok(Box::new(rt.block_on(App::new(cc))?))),
+    ) {
+        eprintln!("Encountered error in window creation process: {}", e);
+        std::process::exit(1);
+    }
 }
 
 use eframe::egui::{
@@ -71,15 +84,21 @@ use eframe::egui::{
 };
 
 async fn create_and_parse_answer(pc: &PeerConnection) -> String {
-    let answer = pc.create_answer(AnswerOptions::default()).await.unwrap();
-    pc.set_local_description(answer.clone()).await.unwrap();
+    let answer = pc
+        .create_answer(AnswerOptions::default())
+        .await
+        .expect("Should be able to create PeerConnection answer.");
+
+    pc.set_local_description(answer.clone())
+        .await
+        .expect("Should be able to set local description");
 
     let message: PeerMessage = PeerMessage::Description {
         sdp: answer.to_string(),
         is_answer: true,
     };
 
-    serde_json::to_string(&message).unwrap()
+    serde_json::to_string(&message).expect("This serialization shouldn't fail.")
 }
 
 const MARGIN: f32 = 4.0;
@@ -140,8 +159,228 @@ impl AppColor {
     }
 }
 
+fn choose_device(kind: &str, names: &[String]) -> Result<usize> {
+    let mut device_choice: usize;
+
+    if names.is_empty() {
+        Err(anyhow!("{} list is empty.", kind))?;
+    }
+
+    loop {
+        let mut buf = String::new();
+
+        println!("Available {kind}s:");
+        for (i, name) in names.iter().enumerate() {
+            println!("{}. {}", i, name);
+        }
+
+        println!("Which {kind} do you want? (Select by number)");
+        match std::io::stdin().read_line(&mut buf) {
+            Ok(0) => Err(anyhow!("Can't read from stdin."))?,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                eprintln!("Invalid data. Did you input non-UTF-8 characters?");
+                continue;
+            }
+            Err(e) => {
+                Err(e)?;
+            }
+        }
+
+        device_choice = match buf.trim().parse() {
+            Ok(choice) => choice,
+            Err(e) => {
+                eprintln!("Failed to parse value. Did you input a number?");
+                eprintln!("{}", e);
+                continue;
+            }
+        };
+
+        if device_choice >= names.len() {
+            eprintln!("Device index is too high.");
+            continue;
+        }
+
+        break;
+    }
+
+    Ok(device_choice)
+}
+
+/// For use in constructing the `nokhwa::CallbackCamera`
+fn camera_callback(buffer: Buffer) -> (VideoFrame<I420Buffer>, Vec<u8>) {
+    let res = buffer.resolution();
+    let yuv_image = yuv::YuvPackedImage {
+        yuy: buffer.buffer(),
+        yuy_stride: res.width() * 2,
+        width: res.width(),
+        height: res.height(),
+    };
+
+    let i420_buf = yuyv422_to_i420_buf(&yuv_image);
+    let webcam_frame = VideoFrame::new(VideoRotation::VideoRotation0, i420_buf);
+
+    let w = webcam_frame.buffer.as_ref().width();
+    let h = webcam_frame.buffer.as_ref().height();
+    let mut rgba_buf = vec![0; (w * h * 4) as usize];
+
+    webcam_frame.buffer.to_argb(
+        VideoFormatType::ABGR,
+        &mut rgba_buf,
+        w * 4,
+        w as i32,
+        h as i32,
+    );
+
+    (webcam_frame, rgba_buf)
+}
+
+async fn signalling_loop(
+    peer_connection: PeerConnection,
+    ws_stream: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ice_rx: &mut mpsc::UnboundedReceiver<IceCandidate>,
+    neg_rx: &mut mpsc::UnboundedReceiver<()>,
+) -> Result<()> {
+    let mut peer_role = None;
+
+    loop {
+        tokio::select! {
+            Some(incoming) = ws_stream.next() => {
+                let message = match incoming {
+                    Ok(message) => message,
+                    Err(e) => return Err(anyhow!(e)),
+                };
+                if let Message::Text(text) = message {
+                    // assume ServerMessage
+                    let message = match serde_json::from_str::<ServerMessage>(&text) {
+                        Ok(message) => message,
+                        Err(_e) => {
+                            eprintln!("Couldn't understand message from server.");
+                            eprintln!("Received \"{}\"", text);
+                            continue
+                        }
+                    };
+
+                    match message {
+                        RoomCreated(code) => {
+                            println!("Your room code is: {}", code);
+                        },
+                        RoomJoined => {
+                            println!("You've joined the room. Connecting...");
+                            peer_role = Some(PeerRole::Polite);
+                        },
+                        PeerJoined => {
+                            println!("Peer has joined the room. Connecting...");
+                            peer_role = Some(PeerRole::Impolite);
+                        },
+                        Relaying(string) => {
+                            let message = match serde_json::from_str::<PeerMessage>(&string) {
+                                Ok(message) => message,
+                                Err(_e) => {
+                                    eprintln!("Couldn't understand message from server.");
+                                    eprintln!("Received \"{}\"", text);
+                                    continue
+                                }
+                            };
+
+                            match message {
+                                PeerMessage::Description{sdp, is_answer} => {
+                                    // received offer
+                                    if peer_connection.signaling_state() != SignalingState::Stable && !is_answer {
+                                        // offer conflict, handle with perfect negotiation pattern
+                                        match peer_role {
+                                            None => panic!("Received offer without being given peer role."),
+                                            Some(PeerRole::Polite) => {
+                                                // need to rollback offer
+                                                // SDP text doesn't matter
+                                                let rollback = SessionDescription::parse("", SdpType::Rollback).expect("Should be trivial to parse.");
+                                                peer_connection.set_local_description(rollback).await.expect("Should be able to set rollback description.");
+                                            },
+                                            Some(PeerRole::Impolite) => {
+                                                // ignore opposing offer, we're already sending our own
+                                                continue
+                                            }
+                                        }
+                                    }
+
+                                    let kind = match is_answer {
+                                        true => SdpType::Answer,
+                                        false => SdpType::Offer
+                                    };
+                                    let sdp = SessionDescription::parse(&sdp, kind).unwrap();
+                                    peer_connection.set_remote_description(sdp).await.unwrap();
+
+                                    if !is_answer {
+                                        let message = create_and_parse_answer(&peer_connection).await;
+                                        ws_stream.send(Relay(message).to_message()).await.unwrap();
+                                    }
+                                }
+                                PeerMessage::Candidate(candidate) => {
+                                    let candidate = IceCandidate::parse(
+                                        &candidate.mid,
+                                        candidate.mline_index,
+                                        &candidate.candidate).unwrap();
+
+                                    // drop errors. these candidates may come from an offer that has been rolled back.
+                                    if let Err(e) = peer_connection.add_ice_candidate(candidate).await {
+                                        eprintln!("Error collecting ICE candidate: {}", e);
+                                    };
+                                }
+                            }
+                        },
+                        RoomClosed => {
+                            println!("Room closed!");
+                            ws_stream.close(None).await.unwrap();
+                            break Ok(());
+                        },
+                        Error(error) => {
+                            eprintln!("Received server error: {:?}", error);
+                        }
+                    }
+                }
+            },
+            Some(_) = neg_rx.recv(), if peer_role.is_some() => {
+                if peer_connection.signaling_state() == SignalingState::Stable {
+                    let offer = peer_connection
+                        .create_offer(OfferOptions {
+                            offer_to_receive_video: Some(true),
+                            offer_to_receive_audio: Some(true),
+                            ..Default::default()
+                        })
+                        .await
+                        .expect("Should be able to create offer.");
+
+                    peer_connection
+                        .set_local_description(offer.clone())
+                        .await
+                        .expect("Should be able to set the local description.");
+
+                    let message: PeerMessage = PeerMessage::Description{sdp: offer.to_string(), is_answer: false};
+                    let message: String = serde_json::to_string(&message).expect("This serialization shouldn't fail.");
+                    ws_stream.send(Relay(message).to_message()).await.unwrap();
+                }
+            },
+            Some(candidate) = ice_rx.recv() => {
+                let candidate = Candidate {
+                    mid: candidate.sdp_mid(),
+                    mline_index: candidate.sdp_mline_index(),
+                    candidate: candidate.candidate(),
+                };
+
+                let message = PeerMessage::Candidate(candidate);
+                let message = serde_json::to_string(&message).expect("This serialization shouldn't fail.");
+                let message = Relay(message);
+
+                ws_stream.send(message.to_message()).await.unwrap();
+            }
+        }
+    }
+}
+
 impl App {
-    async fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    async fn new(
+        cc: &eframe::CreationContext<'_>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let ideal_format_type =
             CameraFormat::new_from(640, 480, nokhwa::utils::FrameFormat::YUYV, 30);
         let requested = nokhwa::utils::RequestedFormat::new::<nokhwa::pixel_format::RgbAFormat>(
@@ -156,60 +395,50 @@ impl App {
             false,
         );
 
-        let camera_candidates = nokhwa::query(nokhwa::utils::ApiBackend::Auto).unwrap();
+        let camera_candidates = nokhwa::query(nokhwa::utils::ApiBackend::Auto)?;
 
-        println!("Camera list:");
-        camera_candidates
-            .iter()
-            .enumerate()
-            .for_each(|(i, cand)| println!("{}. {}", i, cand.human_name()));
-        println!("Which camera do you want? (Select by number)");
-
-        let mut buf = String::new();
-        std::io::stdin().read_line(&mut buf).unwrap();
-        let camera_choice: usize = buf.trim().parse().unwrap();
-
-        let capture_source = video_source.clone();
         let client_latest_frame = Arc::new(Mutex::new(None));
-        let ctx = cc.egui_ctx.clone();
-        let local_frame = client_latest_frame.clone();
 
-        let mut camera = nokhwa::CallbackCamera::new(
-            camera_candidates[camera_choice].index().clone(),
-            requested,
-            move |buffer| {
-                let res = buffer.resolution();
-                let yuv_image = yuv::YuvPackedImage {
-                    yuy: buffer.buffer(),
-                    yuy_stride: res.width() * 2,
-                    width: res.width(),
-                    height: res.height(),
-                };
+        let mut camera = loop {
+            let cameras: Vec<String> = camera_candidates
+                .iter()
+                .map(|cand| cand.human_name())
+                .collect();
+            let camera_idx = choose_device("camera", &cameras)?;
 
-                let i420_buf = yuyv422_to_i420_buf(&yuv_image);
-                let webcam_frame = VideoFrame::new(VideoRotation::VideoRotation0, i420_buf);
-                capture_source.capture_frame(&webcam_frame);
+            let capture_source = video_source.clone();
+            let ctx = cc.egui_ctx.clone();
+            let local_frame = client_latest_frame.clone();
 
-                let w = webcam_frame.buffer.as_ref().width();
-                let h = webcam_frame.buffer.as_ref().height();
-                let mut rgba_buf = vec![0; (w * h * 4) as usize];
+            let camera = match nokhwa::CallbackCamera::new(
+                camera_candidates[camera_idx].index().clone(),
+                requested,
+                move |buffer| {
+                    let (webcam_frame, rgba_buf) = camera_callback(buffer);
+                    capture_source.capture_frame(&webcam_frame);
+                    *local_frame.lock().expect("Should be able to acquire lock.") = Some(rgba_buf);
+                    ctx.request_repaint(); // wake egui for next frame
+                },
+            ) {
+                Ok(camera) => camera,
+                Err(e) => {
+                    eprintln!("Couldn't initialize camera! Is this a valid device?");
+                    eprintln!("{}", e);
 
-                webcam_frame.buffer.to_argb(
-                    VideoFormatType::ABGR,
-                    &mut rgba_buf,
-                    w * 4,
-                    w as i32,
-                    h as i32,
-                );
+                    continue;
+                }
+            };
 
-                *local_frame.lock().unwrap() = Some(rgba_buf);
-                ctx.request_repaint(); // wake egui for next frame
-            },
-        )
-        .unwrap();
+            break camera;
+        };
 
-        let res = camera.resolution().unwrap();
-        let render_state = cc.wgpu_render_state.as_ref().unwrap();
+        let res = camera
+            .resolution()
+            .expect("Should be able to get resolution of valid camera.");
+        let render_state = cc
+            .wgpu_render_state
+            .as_ref()
+            .expect("Rendering with wgpu should allow acquisition of render state.");
 
         let texture_descriptor = |label| eframe::wgpu::TextureDescriptor {
             label: Some(label),
@@ -250,7 +479,16 @@ impl App {
         let addr = env::args()
             .nth(1)
             .unwrap_or_else(|| "ws://127.0.0.1:9001".to_string());
-        let (mut ws_stream, _response) = connect_async(addr).await.unwrap();
+        let (mut ws_stream, _response) = match connect_async(addr).await {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("Failed to connect to signalling server.
+                    Make sure you specified the correct IP address, othewise the server might be offline.
+                    Connections can not be made without this server.");
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+        };
 
         let factory = PeerConnectionFactory::default();
 
@@ -260,29 +498,29 @@ impl App {
             "Failed to initialize audio devices."
         );
 
-        println!("Available Microphones:");
-        for i in 0..factory.recording_devices() {
-            println!("{}. {}", i, factory.recording_device_name(i as u16));
+        let mics: Vec<String> = (0..factory.recording_devices())
+            .map(|i| factory.recording_device_name(i as u16))
+            .collect();
+        loop {
+            let mic_idx = choose_device("microphone", &mics)?;
+            if !factory.set_recording_device(mic_idx as u16) {
+                eprintln!("Failed to set recording device.");
+            } else {
+                break;
+            }
         }
 
-        println!("Which microphone do you want? (Select by number)");
-
-        let mut buf = String::new();
-        std::io::stdin().read_line(&mut buf).unwrap();
-        let mic_choice: u16 = buf.trim().parse().unwrap();
-        factory.set_recording_device(mic_choice);
-
-        println!("Available Speakers:");
-        for i in 0..factory.playout_devices() {
-            println!("{}. {}", i, factory.playout_device_name(i as u16));
+        let speakers: Vec<String> = (0..factory.playout_devices())
+            .map(|i| factory.playout_device_name(i as u16))
+            .collect();
+        loop {
+            let speaker_idx = choose_device("speaker", &speakers)?;
+            if !factory.set_playout_device(speaker_idx as u16) {
+                eprintln!("Failed to set playout device.");
+            } else {
+                break;
+            }
         }
-
-        println!("Which speaker do you want? (Select by number)");
-
-        let mut buf = String::new();
-        std::io::stdin().read_line(&mut buf).unwrap();
-        let speaker_choice: u16 = buf.trim().parse().unwrap();
-        factory.set_playout_device(speaker_choice);
 
         factory.set_adm_playout_enabled(true);
         factory.set_adm_recording_enabled(true);
@@ -299,17 +537,23 @@ impl App {
         config.ice_transport_type = IceTransportsType::All;
         config.enable_sctp_snap = false;
 
-        let peer_connection = factory.create_peer_connection(config.clone()).unwrap();
+        let peer_connection = factory.create_peer_connection(config.clone())?;
 
         let (neg_tx, mut neg_rx) = mpsc::unbounded_channel();
         peer_connection.on_negotiation_needed(Some(Box::new(move |_event_id| {
-            neg_tx.send(()).unwrap();
+            // Generally safe to drop errs, they can occur when pc outlives
+            // the tokio::select! loop.
+            if let Err(e) = neg_tx.send(()) {
+                eprintln!("{}", e);
+            }
         })));
 
         let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<IceCandidate>();
 
         peer_connection.on_ice_candidate(Some(Box::new(move |candidate| {
-            ice_tx.send(candidate).unwrap();
+            if let Err(e) = ice_tx.send(candidate) {
+                eprintln!("{}", e);
+            }
         })));
 
         peer_connection.on_connection_state_change(Some(Box::new(move |state| {
@@ -322,12 +566,12 @@ impl App {
         let video_track = libwebrtc::media_stream_track::MediaStreamTrack::Video(
             factory.create_video_track("webcam", video_source.clone()),
         );
-        peer_connection.add_track(video_track, &["0"]).unwrap();
+        peer_connection.add_track(video_track, &["0"])?;
 
         let audio_track = libwebrtc::media_stream_track::MediaStreamTrack::Audio(
             factory.create_device_audio_track("microphone"),
         );
-        peer_connection.add_track(audio_track, &["0"]).unwrap();
+        peer_connection.add_track(audio_track, &["0"])?;
 
         let rt = tokio::runtime::Handle::current();
         let peer_latest_frame = Arc::new(Mutex::new(None));
@@ -355,31 +599,57 @@ impl App {
                             h as i32,
                         );
 
-                        *latest_frame.lock().unwrap() = Some(rgba_buf);
+                        *latest_frame
+                            .lock()
+                            .expect("Should be able to acquire lock.") = Some(rgba_buf);
                         ctx.request_repaint(); // wake egui for next frame
                     }
                 });
             }
         })));
 
-        println!("Create (c) room or Join (j) room?");
-        let mut buf = String::new();
-        std::io::stdin().read_line(&mut buf).unwrap();
-        let answer = buf.trim();
-        let room_choice = match answer {
-            "c" => CreateRoom,
-            "j" => {
-                println!("Enter room code:");
-                let mut buf = String::new();
-                std::io::stdin().read_line(&mut buf).unwrap();
-                let code = buf.trim();
+        let room_choice = loop {
+            println!("Create (c) room or Join (j) room?");
+            let mut buf = String::new();
+            match std::io::stdin().read_line(&mut buf) {
+                Ok(0) => Err(anyhow!("Can't read from stdin."))?,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    eprintln!("Invalid data. Did you input non-UTF-8 characters?");
+                    continue;
+                }
+                Err(e) => {
+                    Err(e)?;
+                }
+            };
+            let answer = buf.trim();
+            let room_choice = match answer {
+                "c" => CreateRoom,
+                "j" => {
+                    println!("Enter room code:");
+                    let mut buf = String::new();
+                    match std::io::stdin().read_line(&mut buf) {
+                        Ok(0) => Err(anyhow!("Can't read from stdin."))?,
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                            eprintln!("Invalid data. Did you input non-UTF-8 characters?");
+                            continue;
+                        }
+                        Err(e) => {
+                            Err(e)?;
+                        }
+                    };
+                    let code = buf.trim();
 
-                JoinRoom(code.to_string())
-            }
-            _ => {
-                eprintln!("Incorrect option: {}, needed \"c\" or \"j\"", answer);
-                std::process::exit(1);
-            }
+                    JoinRoom(code.to_string())
+                }
+                _ => {
+                    eprintln!("Incorrect option: {}, needed \"c\" or \"j\"", answer);
+                    continue;
+                }
+            };
+
+            break room_choice;
         };
 
         let ui_data_channel = peer_connection
@@ -403,132 +673,18 @@ impl App {
             }
         })));
 
-        let mut peer_role = None;
         let pc = peer_connection.clone();
 
         tokio::spawn(async move {
             ws_stream.send(room_choice.to_message()).await.unwrap();
-
-            loop {
-                tokio::select! {
-                    Some(incoming) = ws_stream.next() => {
-                        let message = incoming.unwrap();
-                        if let Message::Text(text) = message {
-                            // assume ServerMessage
-                            let message = serde_json::from_str::<ServerMessage>(&text).unwrap();
-
-                            match message {
-                                RoomCreated(code) => {
-                                    println!("Your room code is: {}", code);
-                                },
-                                RoomJoined => {
-                                    println!("You've joined the room. Connecting...");
-                                    peer_role = Some(PeerRole::Polite);
-                                },
-                                PeerJoined => {
-                                    println!("Peer has joined the room. Connecting...");
-                                    peer_role = Some(PeerRole::Impolite);
-                                },
-                                Relaying(string) => {
-                                    let message: PeerMessage = serde_json::from_str(&string).unwrap();
-
-                                    match message {
-                                        PeerMessage::Description{sdp, is_answer} => {
-                                            // received offer
-                                            if pc.signaling_state() != SignalingState::Stable && !is_answer {
-                                                // offer conflict, handle with perfect negotiation pattern
-                                                match peer_role {
-                                                    None => panic!("Received offer without being given peer role."),
-                                                    Some(PeerRole::Polite) => {
-                                                        // need to rollback offer
-                                                        // SDP text doesn't matter
-                                                        let rollback = SessionDescription::parse("", SdpType::Rollback).unwrap();
-                                                        pc.set_local_description(rollback).await.unwrap();
-                                                    },
-                                                    Some(PeerRole::Impolite) => {
-                                                        // ignore opposing offer, we're already sending our own
-                                                        continue
-                                                    }
-                                                }
-                                            }
-
-                                            let kind = match is_answer {
-                                                true => SdpType::Answer,
-                                                false => SdpType::Offer
-                                            };
-                                            let sdp = SessionDescription::parse(&sdp, kind).unwrap();
-                                            pc.set_remote_description(sdp).await.unwrap();
-
-                                            if !is_answer {
-                                                let message = create_and_parse_answer(&pc).await;
-                                                ws_stream.send(Relay(message).to_message()).await.unwrap();
-                                            }
-                                        }
-                                        PeerMessage::Candidate(candidate) => {
-                                            let candidate = IceCandidate::parse(
-                                                &candidate.mid,
-                                                candidate.mline_index,
-                                                &candidate.candidate).unwrap();
-
-                                            // drop errors. these candidates may come from an offer that has been rolled back.
-                                            if let Err(e) = pc.add_ice_candidate(candidate).await {
-                                                eprintln!("Error collecting ICE candidate: {}", e);
-                                            };
-                                        }
-                                    }
-                                },
-                                RoomClosed => {
-                                    println!("Room closed!");
-                                    ws_stream.close(None).await.unwrap();
-                                    break;
-                                },
-                                Error(error) => {
-                                    eprintln!("Received server error: {:?}", error);
-                                }
-                            }
-                        }
-                    },
-                    Some(_) = neg_rx.recv(), if peer_role.is_some() => {
-                        if pc.signaling_state() == SignalingState::Stable {
-                            let offer = pc
-                                .create_offer(OfferOptions {
-                                    offer_to_receive_video: Some(true),
-                                    offer_to_receive_audio: Some(true),
-                                    ..Default::default()
-                                })
-                                .await
-                                .unwrap();
-
-                            pc
-                                .set_local_description(offer.clone())
-                                .await
-                                .unwrap();
-
-                            let message: PeerMessage = PeerMessage::Description{sdp: offer.to_string(), is_answer: false};
-                            let message: String = serde_json::to_string(&message).unwrap();
-                            ws_stream.send(Relay(message).to_message()).await.unwrap();
-                        }
-                    },
-                    Some(candidate) = ice_rx.recv() => {
-                        let candidate = Candidate {
-                            mid: candidate.sdp_mid(),
-                            mline_index: candidate.sdp_mline_index(),
-                            candidate: candidate.candidate(),
-                        };
-
-                        let message = PeerMessage::Candidate(candidate);
-                        let message = serde_json::to_string(&message).unwrap();
-                        let message = Relay(message);
-
-                        ws_stream.send(message.to_message()).await.unwrap();
-                    }
-                }
-            }
+            signalling_loop(pc, &mut ws_stream, &mut ice_rx, &mut neg_rx)
+                .await
+                .unwrap();
         });
 
-        camera.open_stream().unwrap();
+        camera.open_stream()?;
 
-        App {
+        Ok(App {
             _camera: camera,
             _peer_connection: peer_connection,
             _factory: factory,
@@ -549,7 +705,7 @@ impl App {
 
             ui_data_channel,
             ui_event_receiver: ui_rx,
-        }
+        })
     }
 }
 
@@ -561,50 +717,66 @@ impl eframe::App for App {
     fn logic(&mut self, _ctx: &egui::Context, frame: &mut eframe::Frame) {
         let res = self.camera_res;
 
-        let peer_next_frame = self.peer_latest_frame.lock().unwrap().take();
+        let peer_next_frame = self
+            .peer_latest_frame
+            .lock()
+            .expect("Should be able to acquire lock.")
+            .take();
         if let Some(frame_data) = peer_next_frame {
-            frame.wgpu_render_state().unwrap().queue.write_texture(
-                eframe::wgpu::TexelCopyTextureInfo {
-                    texture: &self.peer_texture,
-                    mip_level: 0,
-                    origin: eframe::wgpu::Origin3d::ZERO,
-                    aspect: eframe::wgpu::TextureAspect::All,
-                },
-                &frame_data,
-                eframe::wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * res.width()),
-                    rows_per_image: Some(res.height()),
-                },
-                eframe::wgpu::Extent3d {
-                    width: res.width(),
-                    height: res.height(),
-                    depth_or_array_layers: 1,
-                },
-            );
+            frame
+                .wgpu_render_state()
+                .expect("Using wgpu to render, so should be able to acquire render_state.")
+                .queue
+                .write_texture(
+                    eframe::wgpu::TexelCopyTextureInfo {
+                        texture: &self.peer_texture,
+                        mip_level: 0,
+                        origin: eframe::wgpu::Origin3d::ZERO,
+                        aspect: eframe::wgpu::TextureAspect::All,
+                    },
+                    &frame_data,
+                    eframe::wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * res.width()),
+                        rows_per_image: Some(res.height()),
+                    },
+                    eframe::wgpu::Extent3d {
+                        width: res.width(),
+                        height: res.height(),
+                        depth_or_array_layers: 1,
+                    },
+                );
         }
 
-        let client_next_frame = self.client_latest_frame.lock().unwrap().take();
+        let client_next_frame = self
+            .client_latest_frame
+            .lock()
+            .expect("Should be able to acquire lock.")
+            .take();
         if let Some(frame_data) = client_next_frame {
-            frame.wgpu_render_state().unwrap().queue.write_texture(
-                eframe::wgpu::TexelCopyTextureInfo {
-                    texture: &self.client_texture,
-                    mip_level: 0,
-                    origin: eframe::wgpu::Origin3d::ZERO,
-                    aspect: eframe::wgpu::TextureAspect::All,
-                },
-                &frame_data,
-                eframe::wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * res.width()),
-                    rows_per_image: Some(res.height()),
-                },
-                eframe::wgpu::Extent3d {
-                    width: res.width(),
-                    height: res.height(),
-                    depth_or_array_layers: 1,
-                },
-            );
+            frame
+                .wgpu_render_state()
+                .expect("Using wgpu to render, so should be able to acquire render_state.")
+                .queue
+                .write_texture(
+                    eframe::wgpu::TexelCopyTextureInfo {
+                        texture: &self.client_texture,
+                        mip_level: 0,
+                        origin: eframe::wgpu::Origin3d::ZERO,
+                        aspect: eframe::wgpu::TextureAspect::All,
+                    },
+                    &frame_data,
+                    eframe::wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * res.width()),
+                        rows_per_image: Some(res.height()),
+                    },
+                    eframe::wgpu::Extent3d {
+                        width: res.width(),
+                        height: res.height(),
+                        depth_or_array_layers: 1,
+                    },
+                );
         }
 
         while let Ok(event) = self.ui_event_receiver.try_recv() {
@@ -689,7 +861,8 @@ impl eframe::App for App {
                 AppShape::Rect => AppShape::Heart,
                 AppShape::Heart => AppShape::Circle,
             };
-            let shape_event_data = serde_json::to_vec(&UIEvent::ShapeChange(self.shape)).unwrap();
+            let shape_event_data = serde_json::to_vec(&UIEvent::ShapeChange(self.shape))
+                .expect("Should be serializable.");
             self.ui_data_channel.send(&shape_event_data, false).unwrap();
         }
 
@@ -699,7 +872,8 @@ impl eframe::App for App {
                 AppColor::Yellow => AppColor::Purple,
                 AppColor::Purple => AppColor::Pink,
             };
-            let color_event_data = serde_json::to_vec(&UIEvent::ColorChange(self.color)).unwrap();
+            let color_event_data = serde_json::to_vec(&UIEvent::ColorChange(self.color))
+                .expect("Should be serializable.");
             self.ui_data_channel.send(&color_event_data, false).unwrap();
         }
     }
@@ -729,7 +903,7 @@ fn yuyv422_to_i420_buf(img: &YuvPackedImage<u8>) -> I420Buffer {
         height: img.height,
     };
 
-    yuyv422_to_yuv420(&mut planar_dst, img).unwrap();
+    yuyv422_to_yuv420(&mut planar_dst, img).expect("Passed buffer should be valid data.");
     i420_buf
 }
 
