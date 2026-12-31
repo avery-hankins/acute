@@ -70,6 +70,18 @@ use eframe::egui::{
     ViewportBuilder, ViewportCommand, epaint::Vertex, pos2, vec2,
 };
 
+async fn create_and_parse_answer(pc: &PeerConnection) -> String {
+    let answer = pc.create_answer(AnswerOptions::default()).await.unwrap();
+    pc.set_local_description(answer.clone()).await.unwrap();
+
+    let message: PeerMessage = PeerMessage::Description {
+        sdp: answer.to_string(),
+        is_answer: true,
+    };
+
+    serde_json::to_string(&message).unwrap()
+}
+
 const MARGIN: f32 = 4.0;
 
 struct App {
@@ -391,7 +403,7 @@ impl App {
             }
         })));
 
-        let mut _peer_role = None;
+        let mut peer_role = None;
         let pc = peer_connection.clone();
 
         tokio::spawn(async move {
@@ -411,30 +423,11 @@ impl App {
                                 },
                                 RoomJoined => {
                                     println!("You've joined the room. Connecting...");
-                                    _peer_role = Some(PeerRole::Polite);
-
+                                    peer_role = Some(PeerRole::Polite);
                                 },
                                 PeerJoined => {
                                     println!("Peer has joined the room. Connecting...");
-                                    _peer_role = Some(PeerRole::Impolite);
-
-                                    let offer = pc
-                                        .create_offer(OfferOptions {
-                                            offer_to_receive_video: Some(true),
-                                            offer_to_receive_audio: Some(true),
-                                            ..Default::default()
-                                        })
-                                        .await
-                                        .unwrap();
-
-                                    pc
-                                        .set_local_description(offer.clone())
-                                        .await
-                                        .unwrap();
-
-                                    let message: PeerMessage = PeerMessage::Description{sdp: offer.to_string(), is_answer: false};
-                                    let message: String = serde_json::to_string(&message).unwrap();
-                                    ws_stream.send(Relay(message).into()).await.unwrap();
+                                    peer_role = Some(PeerRole::Impolite);
                                 },
                                 Relaying(string) => {
                                     let message: PeerMessage = serde_json::from_str(&string).unwrap();
@@ -442,6 +435,23 @@ impl App {
                                     match message {
                                         PeerMessage::Description{sdp, is_answer} => {
                                             // received offer
+                                            if pc.signaling_state() != SignalingState::Stable && !is_answer {
+                                                // offer conflict, handle with perfect negotiation pattern
+                                                match peer_role {
+                                                    None => panic!("Received offer without being given peer role."),
+                                                    Some(PeerRole::Polite) => {
+                                                        // need to rollback offer
+                                                        // SDP text doesn't matter
+                                                        let rollback = SessionDescription::parse("", SdpType::Rollback).unwrap();
+                                                        pc.set_local_description(rollback).await.unwrap();
+                                                    },
+                                                    Some(PeerRole::Impolite) => {
+                                                        // ignore opposing offer, we're already sending our own
+                                                        continue
+                                                    }
+                                                }
+                                            }
+
                                             let kind = match is_answer {
                                                 true => SdpType::Answer,
                                                 false => SdpType::Offer
@@ -450,18 +460,7 @@ impl App {
                                             pc.set_remote_description(sdp).await.unwrap();
 
                                             if !is_answer {
-                                                // need to reply with answer
-                                                let answer = pc
-                                                    .create_answer(AnswerOptions::default())
-                                                    .await
-                                                    .unwrap();
-                                                pc
-                                                    .set_local_description(answer.clone())
-                                                    .await
-                                                    .unwrap();
-
-                                                let message: PeerMessage = PeerMessage::Description{sdp: answer.to_string(), is_answer: true};
-                                                let message: String = serde_json::to_string(&message).unwrap();
+                                                let message = create_and_parse_answer(&pc).await;
                                                 ws_stream.send(Relay(message).into()).await.unwrap();
                                             }
                                         }
@@ -469,9 +468,12 @@ impl App {
                                             let candidate = IceCandidate::parse(
                                                 &candidate.mid,
                                                 candidate.mline_index,
-                                                &candidate.candidate)
-                                            .unwrap();
-                                            pc.add_ice_candidate(candidate).await.unwrap();
+                                                &candidate.candidate).unwrap();
+
+                                            // drop errors. these candidates may come from an offer that has been rolled back.
+                                            if let Err(e) = pc.add_ice_candidate(candidate).await {
+                                                eprintln!("Error collecting ICE candidate: {}", e);
+                                            };
                                         }
                                     }
                                 },
@@ -486,8 +488,26 @@ impl App {
                             }
                         }
                     },
-                    Some(_) = neg_rx.recv() => {
-                        // perfect negotiation
+                    Some(_) = neg_rx.recv(), if peer_role.is_some() => {
+                        if pc.signaling_state() == SignalingState::Stable {
+                            let offer = pc
+                                .create_offer(OfferOptions {
+                                    offer_to_receive_video: Some(true),
+                                    offer_to_receive_audio: Some(true),
+                                    ..Default::default()
+                                })
+                                .await
+                                .unwrap();
+
+                            pc
+                                .set_local_description(offer.clone())
+                                .await
+                                .unwrap();
+
+                            let message: PeerMessage = PeerMessage::Description{sdp: offer.to_string(), is_answer: false};
+                            let message: String = serde_json::to_string(&message).unwrap();
+                            ws_stream.send(Relay(message).into()).await.unwrap();
+                        }
                     },
                     Some(candidate) = ice_rx.recv() => {
                         let candidate = Candidate {
