@@ -245,7 +245,12 @@ async fn signalling_loop(
 
     loop {
         tokio::select! {
-            Some(incoming) = ws_stream.next() => {
+            incoming = ws_stream.next() => {
+                let incoming = match incoming {
+                    Some(incoming) => incoming,
+                    None => Err(anyhow!("Server disconnected"))?
+                };
+
                 let message = match incoming {
                     Ok(message) => message,
                     Err(e) => return Err(anyhow!(e)),
@@ -307,21 +312,27 @@ async fn signalling_loop(
                                         true => SdpType::Answer,
                                         false => SdpType::Offer
                                     };
-                                    let sdp = SessionDescription::parse(&sdp, kind).unwrap();
-                                    peer_connection.set_remote_description(sdp).await.unwrap();
+                                    let sdp = SessionDescription::parse(&sdp, kind)?;
+                                    peer_connection.set_remote_description(sdp).await?;
 
                                     if !is_answer {
                                         let message = create_and_parse_answer(&peer_connection).await;
-                                        ws_stream.send(Relay(message).to_message()).await.unwrap();
+                                        ws_stream.send(Relay(message).to_message()).await?;
                                     }
                                 }
                                 PeerMessage::Candidate(candidate) => {
-                                    let candidate = IceCandidate::parse(
+                                    // drop errors. these candidates may come from an offer that has been rolled back.
+                                    let candidate = match IceCandidate::parse(
                                         &candidate.mid,
                                         candidate.mline_index,
-                                        &candidate.candidate).unwrap();
+                                        &candidate.candidate) {
+                                            Ok(candidate) => candidate,
+                                            Err(e) => {
+                                                eprintln!("Error parsing peer's ICE candidate: {}", e);
+                                                continue
+                                            }
+                                        };
 
-                                    // drop errors. these candidates may come from an offer that has been rolled back.
                                     if let Err(e) = peer_connection.add_ice_candidate(candidate).await {
                                         eprintln!("Error collecting ICE candidate: {}", e);
                                     };
@@ -330,7 +341,7 @@ async fn signalling_loop(
                         },
                         RoomClosed => {
                             println!("Room closed!");
-                            ws_stream.close(None).await.unwrap();
+                            ws_stream.close(None).await?;
                             break Ok(());
                         },
                         Error(error) => {
@@ -357,7 +368,7 @@ async fn signalling_loop(
 
                     let message: PeerMessage = PeerMessage::Description{sdp: offer.to_string(), is_answer: false};
                     let message: String = serde_json::to_string(&message).expect("This serialization shouldn't fail.");
-                    ws_stream.send(Relay(message).to_message()).await.unwrap();
+                    ws_stream.send(Relay(message).to_message()).await?;
                 }
             },
             Some(candidate) = ice_rx.recv() => {
@@ -371,8 +382,8 @@ async fn signalling_loop(
                 let message = serde_json::to_string(&message).expect("This serialization shouldn't fail.");
                 let message = Relay(message);
 
-                ws_stream.send(message.to_message()).await.unwrap();
-            }
+                ws_stream.send(message.to_message()).await?;
+            },
         }
     }
 }
@@ -661,14 +672,19 @@ impl App {
                     ..Default::default()
                 },
             )
-            .unwrap();
+            .expect("Data channel should be able to be created with valid configuration.");
 
         let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UIEvent>();
         let ctx = cc.egui_ctx.clone();
 
         ui_data_channel.on_message(Some(Box::new(move |buffer| {
             if let Ok(event) = serde_json::from_slice(buffer.data) {
-                let _ = ui_tx.send(event);
+                // TODO in the future, propagate this on an unbounded_channel to show in the UI?
+
+                if let Err(e) = ui_tx.send(event) {
+                    eprintln!("Error receiving UI event.");
+                    eprintln!("{}", e);
+                }
                 ctx.request_repaint();
             }
         })));
@@ -676,10 +692,10 @@ impl App {
         let pc = peer_connection.clone();
 
         tokio::spawn(async move {
-            ws_stream.send(room_choice.to_message()).await.unwrap();
-            signalling_loop(pc, &mut ws_stream, &mut ice_rx, &mut neg_rx)
-                .await
-                .unwrap();
+            if ws_stream.send(room_choice.to_message()).await.is_err() {
+                return;
+            }
+            let _ = signalling_loop(pc, &mut ws_stream, &mut ice_rx, &mut neg_rx).await;
         });
 
         camera.open_stream()?;
@@ -847,23 +863,30 @@ impl eframe::App for App {
         let close = ui.put(button, egui::Button::new("Close")).clicked();
 
         if close || ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
-            self.ui_data_channel
-                .send(&serde_json::to_vec(&UIEvent::StopCall).unwrap(), false)
-                .unwrap();
+            // If sends can't go through data channel, call is probably already stopping
+            let _ = self.ui_data_channel.send(
+                &serde_json::to_vec(&UIEvent::StopCall).expect("Should be trivial to parse."),
+                false,
+            );
+
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
 
         if ui.ctx().input(|i| i.key_pressed(Key::Space)) {
-            // alternate!
             self.shape = match self.shape {
                 AppShape::Circle => AppShape::Star,
                 AppShape::Star => AppShape::Rect,
                 AppShape::Rect => AppShape::Heart,
                 AppShape::Heart => AppShape::Circle,
             };
+
             let shape_event_data = serde_json::to_vec(&UIEvent::ShapeChange(self.shape))
                 .expect("Should be serializable.");
-            self.ui_data_channel.send(&shape_event_data, false).unwrap();
+
+            if let Err(e) = self.ui_data_channel.send(&shape_event_data, false) {
+                eprintln!("Couldn't send UI data to peer.");
+                eprintln!("{}", e);
+            }
         }
 
         if ui.ctx().input(|i| i.key_pressed(Key::Comma)) {
@@ -874,7 +897,11 @@ impl eframe::App for App {
             };
             let color_event_data = serde_json::to_vec(&UIEvent::ColorChange(self.color))
                 .expect("Should be serializable.");
-            self.ui_data_channel.send(&color_event_data, false).unwrap();
+
+            if let Err(e) = self.ui_data_channel.send(&color_event_data, false) {
+                eprintln!("Couldn't send UI data to peer.");
+                eprintln!("{}", e);
+            }
         }
     }
 }
