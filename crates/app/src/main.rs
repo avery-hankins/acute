@@ -16,8 +16,14 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use yuv::{BufferStoreMut, YuvPackedImage, YuvPlanarImageMut, yuyv422_to_yuv420};
 
-use acute_core::{ClientMessage::*, ServerMessage};
-use acute_core::{ServerMessage::*, ToMessage};
+use acute_core::{
+    ClientMessage::{CreateRoom, JoinRoom, Relay},
+    ServerMessage,
+};
+use acute_core::{
+    ServerMessage::{Error, PeerJoined, Relaying, RoomClosed, RoomCreated, RoomJoined},
+    ToMessage,
+};
 
 #[derive(Serialize, Deserialize)]
 enum PeerMessage {
@@ -25,16 +31,19 @@ enum PeerMessage {
     Candidate(Candidate),
 }
 
+/// Should match the format of the `libwebrtc::ice_candidate::IceCandidate`
+/// struct. So we can serialize/deserialize cleanly.
 #[derive(Serialize, Deserialize)]
 struct Candidate {
     mid: String,
     mline_index: i32,
+    #[allow(clippy::struct_field_names)]
     candidate: String,
 }
 
 /// Roles for the WebRTC perfect negotiation pattern.
 /// For more information, see:
-/// https://developer.mozilla.org/en-US/docs/Web/API/WebRTC_API/Perfect_negotiation
+/// <https://developer.mozilla.org/en-US/docs/Web/API/WebRTC_API/Perfect_negotiation>
 enum PeerRole {
     /// A peer who may send out signalling offers, but drops their offer
     /// if they receive an offer from the other peer.
@@ -63,7 +72,7 @@ fn main() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("Couldn't acquire OS resources to create async runtime.");
-            eprintln!("{}", e);
+            eprintln!("{e}");
             std::process::exit(1);
         }
     };
@@ -73,7 +82,7 @@ fn main() {
         options,
         Box::new(|cc| Ok(Box::new(rt.block_on(App::new(cc))?))),
     ) {
-        eprintln!("Encountered error in window creation process: {}", e);
+        eprintln!("Encountered error in window creation process: {e}");
         std::process::exit(1);
     }
 }
@@ -122,9 +131,10 @@ struct App {
     ui_data_channel: DataChannel,
     ui_event_receiver: mpsc::UnboundedReceiver<UIEvent>,
 
+    factory: PeerConnectionFactory, // stored to keep audio stream stuff alive
+    peer_connection: PeerConnection,
+
     _camera: nokhwa::CallbackCamera,
-    _factory: PeerConnectionFactory, // stored to keep audio stream stuff alive
-    _peer_connection: PeerConnection,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -163,7 +173,7 @@ fn choose_device(kind: &str, names: &[String]) -> Result<usize> {
     let mut device_choice: usize;
 
     if names.is_empty() {
-        Err(anyhow!("{} list is empty.", kind))?;
+        Err(anyhow!("{kind} list is empty."))?;
     }
 
     loop {
@@ -171,7 +181,7 @@ fn choose_device(kind: &str, names: &[String]) -> Result<usize> {
 
         println!("Available {kind}s:");
         for (i, name) in names.iter().enumerate() {
-            println!("{}. {}", i, name);
+            println!("{i}. {name}");
         }
 
         println!("Which {kind} do you want? (Select by number)");
@@ -191,7 +201,7 @@ fn choose_device(kind: &str, names: &[String]) -> Result<usize> {
             Ok(choice) => choice,
             Err(e) => {
                 eprintln!("Failed to parse value. Did you input a number?");
-                eprintln!("{}", e);
+                eprintln!("{e}");
                 continue;
             }
         };
@@ -208,7 +218,7 @@ fn choose_device(kind: &str, names: &[String]) -> Result<usize> {
 }
 
 /// For use in constructing the `nokhwa::CallbackCamera`
-fn camera_callback(buffer: Buffer) -> (VideoFrame<I420Buffer>, Vec<u8>) {
+fn camera_callback(buffer: &Buffer) -> (VideoFrame<I420Buffer>, Vec<u8>) {
     let res = buffer.resolution();
     let yuv_image = yuv::YuvPackedImage {
         yuy: buffer.buffer(),
@@ -261,14 +271,14 @@ async fn signalling_loop(
                         Ok(message) => message,
                         Err(_e) => {
                             eprintln!("Couldn't understand message from server.");
-                            eprintln!("Received \"{}\"", text);
+                            eprintln!("Received \"{text}\"");
                             continue
                         }
                     };
 
                     match message {
                         RoomCreated(code) => {
-                            println!("Your room code is: {}", code);
+                            println!("Your room code is: {code}");
                         },
                         RoomJoined => {
                             println!("You've joined the room. Connecting...");
@@ -283,7 +293,7 @@ async fn signalling_loop(
                                 Ok(message) => message,
                                 Err(_e) => {
                                     eprintln!("Couldn't understand message from server.");
-                                    eprintln!("Received \"{}\"", text);
+                                    eprintln!("Received \"{text}\"");
                                     continue
                                 }
                             };
@@ -308,10 +318,7 @@ async fn signalling_loop(
                                         }
                                     }
 
-                                    let kind = match is_answer {
-                                        true => SdpType::Answer,
-                                        false => SdpType::Offer
-                                    };
+                                    let kind = if is_answer { SdpType::Answer } else { SdpType::Offer };
                                     let sdp = SessionDescription::parse(&sdp, kind)?;
                                     peer_connection.set_remote_description(sdp).await?;
 
@@ -328,14 +335,14 @@ async fn signalling_loop(
                                         &candidate.candidate) {
                                             Ok(candidate) => candidate,
                                             Err(e) => {
-                                                eprintln!("Error parsing peer's ICE candidate: {}", e);
+                                                eprintln!("Error parsing peer's ICE candidate: {e}");
                                                 continue
                                             }
                                         };
 
                                     if let Err(e) = peer_connection.add_ice_candidate(candidate).await {
-                                        eprintln!("Error collecting ICE candidate: {}", e);
-                                    };
+                                        eprintln!("Error collecting ICE candidate: {e}");
+                                    }
                                 }
                             }
                         },
@@ -345,12 +352,12 @@ async fn signalling_loop(
                             break Ok(());
                         },
                         Error(error) => {
-                            eprintln!("Received server error: {:?}", error);
+                            eprintln!("Received server error: {error:?}");
                         }
                     }
                 }
             },
-            Some(_) = neg_rx.recv(), if peer_role.is_some() => {
+            Some(()) = neg_rx.recv(), if peer_role.is_some() => {
                 if peer_connection.signaling_state() == SignalingState::Stable {
                     let offer = peer_connection
                         .create_offer(OfferOptions {
@@ -413,7 +420,7 @@ impl App {
         let mut camera = loop {
             let cameras: Vec<String> = camera_candidates
                 .iter()
-                .map(|cand| cand.human_name())
+                .map(nokhwa::utils::CameraInfo::human_name)
                 .collect();
             let camera_idx = choose_device("camera", &cameras)?;
 
@@ -425,7 +432,7 @@ impl App {
                 camera_candidates[camera_idx].index().clone(),
                 requested,
                 move |buffer| {
-                    let (webcam_frame, rgba_buf) = camera_callback(buffer);
+                    let (webcam_frame, rgba_buf) = camera_callback(&buffer);
                     capture_source.capture_frame(&webcam_frame);
                     *local_frame.lock().expect("Should be able to acquire lock.") = Some(rgba_buf);
                     ctx.request_repaint(); // wake egui for next frame
@@ -434,7 +441,7 @@ impl App {
                 Ok(camera) => camera,
                 Err(e) => {
                     eprintln!("Couldn't initialize camera! Is this a valid device?");
-                    eprintln!("{}", e);
+                    eprintln!("{e}");
 
                     continue;
                 }
@@ -496,7 +503,7 @@ impl App {
                 eprintln!("Failed to connect to signalling server.
                     Make sure you specified the correct IP address, othewise the server might be offline.
                     Connections can not be made without this server.");
-                eprintln!("{}", e);
+                eprintln!("{e}");
                 std::process::exit(1);
             }
         };
@@ -514,11 +521,11 @@ impl App {
             .collect();
         loop {
             let mic_idx = choose_device("microphone", &mics)?;
-            if !factory.set_recording_device(mic_idx as u16) {
-                eprintln!("Failed to set recording device.");
-            } else {
+            if factory.set_recording_device(mic_idx as u16) {
                 break;
             }
+
+            eprintln!("Failed to set recording device.");
         }
 
         let speakers: Vec<String> = (0..factory.playout_devices())
@@ -526,11 +533,11 @@ impl App {
             .collect();
         loop {
             let speaker_idx = choose_device("speaker", &speakers)?;
-            if !factory.set_playout_device(speaker_idx as u16) {
-                eprintln!("Failed to set playout device.");
-            } else {
+            if factory.set_playout_device(speaker_idx as u16) {
                 break;
             }
+
+            eprintln!("Failed to set playout device.");
         }
 
         factory.set_adm_playout_enabled(true);
@@ -541,8 +548,8 @@ impl App {
         let mut config = RtcConfiguration::default();
         config.ice_servers = vec![IceServer {
             urls: vec!["stun:stun1.l.google.com:19302".to_string()],
-            username: "".into(),
-            password: "".into(),
+            username: String::new(),
+            password: String::new(),
         }];
         config.continual_gathering_policy = ContinualGatheringPolicy::GatherOnce;
         config.ice_transport_type = IceTransportsType::All;
@@ -555,7 +562,7 @@ impl App {
             // Generally safe to drop errs, they can occur when pc outlives
             // the tokio::select! loop.
             if let Err(e) = neg_tx.send(()) {
-                eprintln!("{}", e);
+                eprintln!("{e}");
             }
         })));
 
@@ -563,7 +570,7 @@ impl App {
 
         peer_connection.on_ice_candidate(Some(Box::new(move |candidate| {
             if let Err(e) = ice_tx.send(candidate) {
-                eprintln!("{}", e);
+                eprintln!("{e}");
             }
         })));
 
@@ -632,7 +639,7 @@ impl App {
                 Err(e) => {
                     Err(e)?;
                 }
-            };
+            }
             let answer = buf.trim();
             let room_choice = match answer {
                 "c" => CreateRoom,
@@ -649,13 +656,13 @@ impl App {
                         Err(e) => {
                             Err(e)?;
                         }
-                    };
+                    }
                     let code = buf.trim();
 
                     JoinRoom(code.to_string())
                 }
                 _ => {
-                    eprintln!("Incorrect option: {}, needed \"c\" or \"j\"", answer);
+                    eprintln!("Incorrect option: {answer}, needed \"c\" or \"j\"");
                     continue;
                 }
             };
@@ -683,7 +690,7 @@ impl App {
 
                 if let Err(e) = ui_tx.send(event) {
                     eprintln!("Error receiving UI event.");
-                    eprintln!("{}", e);
+                    eprintln!("{e}");
                 }
                 ctx.request_repaint();
             }
@@ -702,8 +709,8 @@ impl App {
 
         Ok(App {
             _camera: camera,
-            _peer_connection: peer_connection,
-            _factory: factory,
+            peer_connection,
+            factory,
             camera_res: res,
 
             client_texture,
@@ -885,7 +892,7 @@ impl eframe::App for App {
 
             if let Err(e) = self.ui_data_channel.send(&shape_event_data, false) {
                 eprintln!("Couldn't send UI data to peer.");
-                eprintln!("{}", e);
+                eprintln!("{e}");
             }
         }
 
@@ -900,7 +907,7 @@ impl eframe::App for App {
 
             if let Err(e) = self.ui_data_channel.send(&color_event_data, false) {
                 eprintln!("Couldn't send UI data to peer.");
-                eprintln!("{}", e);
+                eprintln!("{e}");
             }
         }
     }
@@ -908,8 +915,8 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        self._peer_connection.close();
-        self._factory.release_platform_adm();
+        self.peer_connection.close();
+        self.factory.release_platform_adm();
     }
 }
 

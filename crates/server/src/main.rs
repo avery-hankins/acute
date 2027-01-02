@@ -7,9 +7,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 
-use acute_core::ServerMessage::*;
-use acute_core::{ClientMessage, ServerMessage};
-use acute_core::{ServerError::*, ToMessage};
+use acute_core::{ClientMessage, ServerError, ServerMessage, ToMessage};
 
 /// A "Room" for connecting two peers via a shared room code.
 struct Room {
@@ -28,10 +26,10 @@ impl Room {
         let room = room.expect("Early return when room is None");
 
         // ignore errors
-        let _ = room.creator.send(RoomClosed);
+        let _ = room.creator.send(ServerMessage::RoomClosed);
 
         if let Some(peer) = room.peer {
-            let _ = peer.send(RoomClosed);
+            let _ = peer.send(ServerMessage::RoomClosed);
         }
     }
 }
@@ -48,7 +46,7 @@ async fn main() -> Result<(), Error> {
     // Create the event loop and TCP listener we'll accept connections on.
     let try_socket = TcpListener::bind(&addr).await;
     let listener = try_socket.expect("Failed to bind");
-    println!("Listening on: {}", addr);
+    println!("Listening on: {addr}");
 
     while let Ok((stream, _)) = listener.accept().await {
         tokio::spawn(accept_connection(stream));
@@ -61,13 +59,13 @@ async fn accept_connection(stream: TcpStream) {
     let addr = stream
         .peer_addr()
         .expect("connected streams should have a peer address");
-    println!("Peer address: {}", addr);
+    println!("Peer address: {addr}");
 
     let mut ws_stream = tokio_tungstenite::accept_async(stream)
         .await
         .expect("Error during the websocket handshake occurred");
 
-    println!("New WebSocket connection: {}", addr);
+    println!("New WebSocket connection: {addr}");
 
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMessage>();
     let mut current_room: Option<String> = None;
@@ -78,7 +76,7 @@ async fn accept_connection(stream: TcpStream) {
                 match incoming {
                     None => break,
                     Some(Err(e)) => {
-                        eprintln!("Error accepting websocket message: {}", e);
+                        eprintln!("Error accepting websocket message: {e}");
                         break;
                     },
                     Some(Ok(msg)) => handle_message(msg, &tx, &mut current_room).await,
@@ -87,12 +85,12 @@ async fn accept_connection(stream: TcpStream) {
             Some(msg) = rx.recv() => {
                 let res = ws_stream.send(msg.to_message()).await;
 
-                if msg == RoomClosed {
+                if msg == ServerMessage::RoomClosed {
                     current_room = None;
                 }
 
                 if let Err(e) = res {
-                    eprintln!("Error receiving message from server: {}", e);
+                    eprintln!("Error receiving message from server: {e}");
                     break;
                 }
             }
@@ -114,7 +112,7 @@ async fn handle_message(
     let client_message = match serde_json::from_str::<ClientMessage>(text.trim()) {
         Ok(msg) => msg,
         Err(_e) => {
-            let _ = tx.send(Error(InvalidMessage));
+            let _ = tx.send(ServerMessage::Error(ServerError::InvalidMessage));
             return;
         }
     };
@@ -122,7 +120,7 @@ async fn handle_message(
     match client_message {
         ClientMessage::CreateRoom => {
             if established_room_code.is_some() {
-                let _ = tx.send(Error(AlreadyInRoom));
+                let _ = tx.send(ServerMessage::Error(ServerError::AlreadyInRoom));
                 return;
             }
 
@@ -146,12 +144,12 @@ async fn handle_message(
             }
 
             *established_room_code = Some(room_code.clone());
-            let response = RoomCreated(room_code.clone());
-            if tx.send(response).is_err() {};
+            let response = ServerMessage::RoomCreated(room_code.clone());
+            let _ = tx.send(response);
         }
         ClientMessage::JoinRoom(code) => {
             if established_room_code.is_some() {
-                let _ = tx.send(Error(AlreadyInRoom));
+                let _ = tx.send(ServerMessage::Error(ServerError::AlreadyInRoom));
                 return;
             }
 
@@ -161,8 +159,8 @@ async fn handle_message(
                     *established_room_code = Some(code.clone());
                     peer_connection.peer = Some(tx.clone());
 
-                    let creator_res = peer_connection.creator.send(PeerJoined);
-                    let peer_res = tx.send(RoomJoined);
+                    let creator_res = peer_connection.creator.send(ServerMessage::PeerJoined);
+                    let peer_res = tx.send(ServerMessage::RoomJoined);
 
                     if let Err(_e) = creator_res {
                         Room::close(&code, &mut connections);
@@ -171,17 +169,17 @@ async fn handle_message(
                         Room::close(&code, &mut connections);
                     }
                 } else {
-                    let _ = tx.send(Error(RoomFull));
+                    let _ = tx.send(ServerMessage::Error(ServerError::RoomFull));
                 }
             } else {
-                let _ = tx.send(Error(RoomNotFound));
+                let _ = tx.send(ServerMessage::Error(ServerError::RoomNotFound));
             }
         }
         ClientMessage::Relay(message) => {
             // Send to OTHER peer's tx
 
             if established_room_code.is_none() {
-                let _ = tx.send(Error(RoomNotFound));
+                let _ = tx.send(ServerMessage::Error(ServerError::RoomNotFound));
                 return;
             }
             let room_code = established_room_code
@@ -190,19 +188,16 @@ async fn handle_message(
 
             let mut connections = CONNECTIONS.lock().await;
 
-            let room = match connections.get(room_code) {
-                Some(room) => room,
-                None => {
-                    let _ = tx.send(Error(RoomNotFound));
-                    return;
-                }
+            let Some(room) = connections.get(room_code) else {
+                let _ = tx.send(ServerMessage::Error(ServerError::RoomNotFound));
+                return;
             };
 
             let other_peer = if room.creator.same_channel(tx) {
                 let peer = room.peer.as_ref();
 
                 if peer.is_none() {
-                    let _ = tx.send(Error(PeerNotFound));
+                    let _ = tx.send(ServerMessage::Error(ServerError::PeerNotFound));
                     return;
                 }
 
@@ -220,17 +215,16 @@ async fn handle_message(
         }
         ClientMessage::CloseRoom => {
             if established_room_code.is_none() {
-                let _ = tx.send(Error(RoomNotFound));
+                let _ = tx.send(ServerMessage::Error(ServerError::RoomNotFound));
                 return;
             }
 
             let mut connections = CONNECTIONS.lock().await;
 
             Room::close(
-                &established_room_code
+                established_room_code
                     .as_ref()
-                    .expect("Code is established to be Some(...)")
-                    .to_string(),
+                    .expect("Code is established to be Some(...)"),
                 &mut connections,
             );
         }
