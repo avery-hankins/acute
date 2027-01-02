@@ -5,53 +5,25 @@ use libwebrtc::{
 };
 
 use anyhow::{Result, anyhow};
+use eframe::egui::{
+    self, Color32, Key, PointerButton, Rect, Sense, Shape, Stroke, ViewportBuilder,
+    ViewportCommand, vec2,
+};
 use futures::{SinkExt, StreamExt};
 use nokhwa::Buffer;
 use nokhwa::utils::CameraFormat;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::sync::{Arc, Mutex};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_tungstenite::connect_async;
 use yuv::{BufferStoreMut, YuvPackedImage, YuvPlanarImageMut, yuyv422_to_yuv420};
 
-use acute_core::{
-    ClientMessage::{CreateRoom, JoinRoom, Relay},
-    ServerMessage,
-};
-use acute_core::{
-    ServerMessage::{Error, PeerJoined, Relaying, RoomClosed, RoomCreated, RoomJoined},
-    ToMessage,
-};
+use acute_core::ClientMessage::{CreateRoom, JoinRoom};
+use acute_core::ToMessage;
 
-#[derive(Serialize, Deserialize)]
-enum PeerMessage {
-    Description { sdp: String, is_answer: bool },
-    Candidate(Candidate),
-}
-
-/// Should match the format of the `libwebrtc::ice_candidate::IceCandidate`
-/// struct. So we can serialize/deserialize cleanly.
-#[derive(Serialize, Deserialize)]
-struct Candidate {
-    mid: String,
-    mline_index: i32,
-    #[allow(clippy::struct_field_names)]
-    candidate: String,
-}
-
-/// Roles for the WebRTC perfect negotiation pattern.
-/// For more information, see:
-/// <https://developer.mozilla.org/en-US/docs/Web/API/WebRTC_API/Perfect_negotiation>
-enum PeerRole {
-    /// A peer who may send out signalling offers, but drops their offer
-    /// if they receive an offer from the other peer.
-    Polite,
-    /// A peer who always ignores colliding offers. The impolite peer always
-    /// wins collisions.
-    Impolite,
-}
+mod geometry;
+mod signaling;
 
 fn main() {
     let options = eframe::NativeOptions {
@@ -85,29 +57,6 @@ fn main() {
         eprintln!("Encountered error in window creation process: {e}");
         std::process::exit(1);
     }
-}
-
-use eframe::egui::{
-    self, Color32, Key, Mesh, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Vec2,
-    ViewportBuilder, ViewportCommand, epaint::Vertex, pos2, vec2,
-};
-
-async fn create_and_parse_answer(pc: &PeerConnection) -> String {
-    let answer = pc
-        .create_answer(AnswerOptions::default())
-        .await
-        .expect("Should be able to create PeerConnection answer.");
-
-    pc.set_local_description(answer.clone())
-        .await
-        .expect("Should be able to set local description");
-
-    let message: PeerMessage = PeerMessage::Description {
-        sdp: answer.to_string(),
-        is_answer: true,
-    };
-
-    serde_json::to_string(&message).expect("This serialization shouldn't fail.")
 }
 
 const MARGIN: f32 = 4.0;
@@ -245,156 +194,6 @@ fn camera_callback(buffer: &Buffer) -> (VideoFrame<I420Buffer>, Vec<u8>) {
     (webcam_frame, rgba_buf)
 }
 
-async fn signalling_loop(
-    peer_connection: PeerConnection,
-    ws_stream: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
-    ice_rx: &mut mpsc::UnboundedReceiver<IceCandidate>,
-    neg_rx: &mut mpsc::UnboundedReceiver<()>,
-) -> Result<()> {
-    let mut peer_role = None;
-
-    loop {
-        tokio::select! {
-            incoming = ws_stream.next() => {
-                let incoming = match incoming {
-                    Some(incoming) => incoming,
-                    None => Err(anyhow!("Server disconnected"))?
-                };
-
-                let message = match incoming {
-                    Ok(message) => message,
-                    Err(e) => return Err(anyhow!(e)),
-                };
-                if let Message::Text(text) = message {
-                    // assume ServerMessage
-                    let message = match serde_json::from_str::<ServerMessage>(&text) {
-                        Ok(message) => message,
-                        Err(_e) => {
-                            eprintln!("Couldn't understand message from server.");
-                            eprintln!("Received \"{text}\"");
-                            continue
-                        }
-                    };
-
-                    match message {
-                        RoomCreated(code) => {
-                            println!("Your room code is: {code}");
-                        },
-                        RoomJoined => {
-                            println!("You've joined the room. Connecting...");
-                            peer_role = Some(PeerRole::Polite);
-                        },
-                        PeerJoined => {
-                            println!("Peer has joined the room. Connecting...");
-                            peer_role = Some(PeerRole::Impolite);
-                        },
-                        Relaying(string) => {
-                            let message = match serde_json::from_str::<PeerMessage>(&string) {
-                                Ok(message) => message,
-                                Err(_e) => {
-                                    eprintln!("Couldn't understand message from server.");
-                                    eprintln!("Received \"{text}\"");
-                                    continue
-                                }
-                            };
-
-                            match message {
-                                PeerMessage::Description{sdp, is_answer} => {
-                                    // received offer
-                                    if peer_connection.signaling_state() != SignalingState::Stable && !is_answer {
-                                        // offer conflict, handle with perfect negotiation pattern
-                                        match peer_role {
-                                            None => panic!("Received offer without being given peer role."),
-                                            Some(PeerRole::Polite) => {
-                                                // need to rollback offer
-                                                // SDP text doesn't matter
-                                                let rollback = SessionDescription::parse("", SdpType::Rollback).expect("Should be trivial to parse.");
-                                                peer_connection.set_local_description(rollback).await.expect("Should be able to set rollback description.");
-                                            },
-                                            Some(PeerRole::Impolite) => {
-                                                // ignore opposing offer, we're already sending our own
-                                                continue
-                                            }
-                                        }
-                                    }
-
-                                    let kind = if is_answer { SdpType::Answer } else { SdpType::Offer };
-                                    let sdp = SessionDescription::parse(&sdp, kind)?;
-                                    peer_connection.set_remote_description(sdp).await?;
-
-                                    if !is_answer {
-                                        let message = create_and_parse_answer(&peer_connection).await;
-                                        ws_stream.send(Relay(message).to_message()).await?;
-                                    }
-                                }
-                                PeerMessage::Candidate(candidate) => {
-                                    // drop errors. these candidates may come from an offer that has been rolled back.
-                                    let candidate = match IceCandidate::parse(
-                                        &candidate.mid,
-                                        candidate.mline_index,
-                                        &candidate.candidate) {
-                                            Ok(candidate) => candidate,
-                                            Err(e) => {
-                                                eprintln!("Error parsing peer's ICE candidate: {e}");
-                                                continue
-                                            }
-                                        };
-
-                                    if let Err(e) = peer_connection.add_ice_candidate(candidate).await {
-                                        eprintln!("Error collecting ICE candidate: {e}");
-                                    }
-                                }
-                            }
-                        },
-                        RoomClosed => {
-                            println!("Room closed!");
-                            ws_stream.close(None).await?;
-                            break Ok(());
-                        },
-                        Error(error) => {
-                            eprintln!("Received server error: {error:?}");
-                        }
-                    }
-                }
-            },
-            Some(()) = neg_rx.recv(), if peer_role.is_some() => {
-                if peer_connection.signaling_state() == SignalingState::Stable {
-                    let offer = peer_connection
-                        .create_offer(OfferOptions {
-                            offer_to_receive_video: Some(true),
-                            offer_to_receive_audio: Some(true),
-                            ..Default::default()
-                        })
-                        .await
-                        .expect("Should be able to create offer.");
-
-                    peer_connection
-                        .set_local_description(offer.clone())
-                        .await
-                        .expect("Should be able to set the local description.");
-
-                    let message: PeerMessage = PeerMessage::Description{sdp: offer.to_string(), is_answer: false};
-                    let message: String = serde_json::to_string(&message).expect("This serialization shouldn't fail.");
-                    ws_stream.send(Relay(message).to_message()).await?;
-                }
-            },
-            Some(candidate) = ice_rx.recv() => {
-                let candidate = Candidate {
-                    mid: candidate.sdp_mid(),
-                    mline_index: candidate.sdp_mline_index(),
-                    candidate: candidate.candidate(),
-                };
-
-                let message = PeerMessage::Candidate(candidate);
-                let message = serde_json::to_string(&message).expect("This serialization shouldn't fail.");
-                let message = Relay(message);
-
-                ws_stream.send(message.to_message()).await?;
-            },
-        }
-    }
-}
-
 impl App {
     async fn new(
         cc: &eframe::CreationContext<'_>,
@@ -493,14 +292,14 @@ impl App {
             eframe::wgpu::FilterMode::Linear,
         );
 
-        // connect to signalling server
+        // connect to signaling server
         let addr = env::args()
             .nth(1)
             .unwrap_or_else(|| "ws://127.0.0.1:9001".to_string());
         let (mut ws_stream, _response) = match connect_async(addr).await {
             Ok(x) => x,
             Err(e) => {
-                eprintln!("Failed to connect to signalling server.
+                eprintln!("Failed to connect to signaling server.
                     Make sure you specified the correct IP address, othewise the server might be offline.
                     Connections can not be made without this server.");
                 eprintln!("{e}");
@@ -702,7 +501,7 @@ impl App {
             if ws_stream.send(room_choice.to_message()).await.is_err() {
                 return;
             }
-            let _ = signalling_loop(pc, &mut ws_stream, &mut ice_rx, &mut neg_rx).await;
+            let _ = signaling::signaling_loop(pc, &mut ws_stream, &mut ice_rx, &mut neg_rx).await;
         });
 
         camera.open_stream()?;
@@ -817,17 +616,17 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let rect = ui.max_rect();
         let (peer_center, peer_outline) = match self.peer_shape {
-            AppShape::Circle => circle(rect.shrink(MARGIN)),
-            AppShape::Star => star(rect.shrink(MARGIN)),
-            AppShape::Rect => rectangle(rect.shrink(MARGIN)),
-            AppShape::Heart => heart(rect.shrink(MARGIN)),
+            AppShape::Circle => geometry::circle(rect.shrink(MARGIN)),
+            AppShape::Star => geometry::star(rect.shrink(MARGIN)),
+            AppShape::Rect => geometry::rectangle(rect.shrink(MARGIN)),
+            AppShape::Heart => geometry::heart(rect.shrink(MARGIN)),
         };
 
         let (client_center, client_outline) = match self.shape {
-            AppShape::Circle => circle(rect.shrink(MARGIN) / 2.0),
-            AppShape::Star => star(rect.shrink(MARGIN) / 2.0),
-            AppShape::Rect => rectangle(rect.shrink(MARGIN) / 2.0),
-            AppShape::Heart => heart(rect.shrink(MARGIN) / 2.0),
+            AppShape::Circle => geometry::circle(rect.shrink(MARGIN) / 2.0),
+            AppShape::Star => geometry::star(rect.shrink(MARGIN) / 2.0),
+            AppShape::Rect => geometry::rectangle(rect.shrink(MARGIN) / 2.0),
+            AppShape::Heart => geometry::heart(rect.shrink(MARGIN) / 2.0),
         };
 
         let tex_size = vec2(
@@ -835,7 +634,7 @@ impl eframe::App for App {
             self.camera_res.height() as f32,
         );
 
-        ui.painter().add(textured(
+        ui.painter().add(geometry::textured(
             peer_center,
             &peer_outline,
             self.peer_texture_id,
@@ -846,7 +645,7 @@ impl eframe::App for App {
             Stroke::new(MARGIN, self.peer_color.to_color()),
         ));
 
-        ui.painter().add(textured(
+        ui.painter().add(geometry::textured(
             client_center,
             &client_outline,
             self.client_texture_id,
@@ -860,7 +659,7 @@ impl eframe::App for App {
         let drag = ui.interact(rect, ui.scope_id().with("drag"), Sense::click_and_drag());
         if drag.drag_started_by(PointerButton::Primary) {
             let origin = ui.ctx().input(|i| i.pointer.press_origin());
-            if origin.is_some_and(|p| contains(&peer_outline, p)) {
+            if origin.is_some_and(|p| geometry::contains(&peer_outline, p)) {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             }
         }
@@ -939,121 +738,4 @@ fn yuyv422_to_i420_buf(img: &YuvPackedImage<u8>) -> I420Buffer {
 
     yuyv422_to_yuv420(&mut planar_dst, img).expect("Passed buffer should be valid data.");
     i420_buf
-}
-
-// Temporary slop geometry:
-
-/// Heart outline fitted inside `rect`, plus an interior point that can see
-/// every edge (which is what makes the triangle fan in `fill` valid).
-fn heart(rect: Rect) -> (Pos2, Vec<Pos2>) {
-    const N: usize = 160;
-    // Extents of the curve below, with y pointing down.
-    const WIDTH: f32 = 32.0;
-    const TOP: f32 = -11.93;
-    const BOTTOM: f32 = 17.0;
-
-    let scale = (rect.width() / WIDTH).min(rect.height() / (BOTTOM - TOP));
-    let center = pos2(
-        rect.center().x,
-        rect.center().y - scale * (TOP + BOTTOM) / 2.0,
-    );
-
-    let outline = (0..N)
-        .map(|i| {
-            let t = i as f32 / N as f32 * std::f32::consts::TAU;
-            let x = 16.0 * t.sin().powi(3);
-            let y =
-                13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos();
-            center + vec2(x, -y) * scale
-        })
-        .collect();
-
-    (center, outline)
-}
-
-fn rectangle(rect: Rect) -> (Pos2, Vec<Pos2>) {
-    let outline = vec![
-        rect.left_top(),
-        rect.right_top(),
-        rect.right_bottom(),
-        rect.left_bottom(),
-    ];
-    (rect.center(), outline)
-}
-
-/// Largest circle centered in `rect`.
-fn circle(rect: Rect) -> (Pos2, Vec<Pos2>) {
-    const N: usize = 96;
-    let center = rect.center();
-    let r = rect.width().min(rect.height()) / 2.0;
-
-    let outline = (0..N)
-        .map(|i| {
-            let t = i as f32 / N as f32 * std::f32::consts::TAU;
-            center + vec2(t.cos(), t.sin()) * r
-        })
-        .collect();
-
-    (center, outline)
-}
-
-/// Five-pointed star, point up, inscribed in the largest circle centered in `rect`.
-fn star(rect: Rect) -> (Pos2, Vec<Pos2>) {
-    const POINTS: usize = 5;
-    // Inner/outer radius ratio of a regular pentagram.
-    const INNER: f32 = 0.382;
-
-    let center = rect.center();
-    let r = rect.width().min(rect.height()) / 2.0;
-
-    let outline = (0..2 * POINTS)
-        .map(|i| {
-            let t = i as f32 / (2 * POINTS) as f32 * std::f32::consts::TAU;
-            let radius = if i % 2 == 0 { r } else { r * INNER };
-            // Start at the top (−y is up in screen space).
-            center + vec2(t.sin(), -t.cos()) * radius
-        })
-        .collect();
-
-    (center, outline)
-}
-
-/// Triangle fan like `fill`, with the texture mapped to cover the shape's
-/// bounding box while preserving its aspect ratio.
-fn textured(center: Pos2, outline: &[Pos2], tex: egui::TextureId, tex_size: Vec2) -> Shape {
-    let bounds = Rect::from_points(outline);
-    let scale = (bounds.width() / tex_size.x).max(bounds.height() / tex_size.y);
-    let img = Rect::from_center_size(bounds.center(), tex_size * scale);
-
-    let uv = |p: Pos2| {
-        let t = (p - img.min) / img.size();
-        pos2(1.0 - t.x, t.y)
-    };
-
-    let mut mesh = Mesh::with_texture(tex);
-    for p in std::iter::once(center).chain(outline.iter().copied()) {
-        mesh.vertices.push(Vertex {
-            pos: p,
-            uv: uv(p),
-            color: Color32::WHITE,
-        });
-    }
-    let n = outline.len() as u32;
-    for i in 0..n {
-        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
-    }
-    Shape::mesh(mesh)
-}
-
-/// Even-odd point-in-polygon test.
-fn contains(outline: &[Pos2], p: Pos2) -> bool {
-    let mut inside = false;
-    let mut a = outline[outline.len() - 1];
-    for &b in outline {
-        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
-            inside = !inside;
-        }
-        a = b;
-    }
-    inside
 }
