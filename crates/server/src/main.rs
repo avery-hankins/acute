@@ -117,116 +117,139 @@ async fn handle_message(
         }
     };
 
+    // dispatch method
     match client_message {
-        ClientMessage::CreateRoom => {
-            if established_room_code.is_some() {
-                let _ = tx.send(ServerMessage::Error(ServerError::AlreadyInRoom));
-                return;
-            }
+        ClientMessage::CreateRoom => handle_create_room(tx, established_room_code).await,
+        ClientMessage::JoinRoom(code) => handle_join_room(tx, established_room_code, code).await,
+        ClientMessage::Relay(message) => handle_relay(tx, established_room_code, message).await,
+        ClientMessage::CloseRoom => handle_close_room(tx, established_room_code).await,
+    }
+}
 
-            // randomly generate string until unused code is found
-            let mut room_code: String;
-            loop {
-                room_code = Alphanumeric
-                    .sample_string(&mut rand::rng(), 4)
-                    .to_uppercase();
+async fn handle_create_room(
+    tx: &mpsc::UnboundedSender<ServerMessage>,
+    established_room_code: &mut Option<String>,
+) {
+    if established_room_code.is_some() {
+        let _ = tx.send(ServerMessage::Error(ServerError::AlreadyInRoom));
+        return;
+    }
 
-                if !CONNECTIONS.lock().await.contains_key(&room_code) {
-                    CONNECTIONS.lock().await.insert(
-                        room_code.clone(),
-                        Room {
-                            creator: tx.clone(),
-                            peer: None,
-                        },
-                    );
-                    break;
-                }
-            }
+    // randomly generate string until unused code is found
+    let mut room_code: String;
+    loop {
+        room_code = Alphanumeric
+            .sample_string(&mut rand::rng(), 4)
+            .to_uppercase();
 
-            *established_room_code = Some(room_code.clone());
-            let response = ServerMessage::RoomCreated(room_code.clone());
-            let _ = tx.send(response);
-        }
-        ClientMessage::JoinRoom(code) => {
-            if established_room_code.is_some() {
-                let _ = tx.send(ServerMessage::Error(ServerError::AlreadyInRoom));
-                return;
-            }
-
-            let mut connections = CONNECTIONS.lock().await;
-            if let Some(peer_connection) = connections.get_mut(&code) {
-                if peer_connection.peer.is_none() {
-                    *established_room_code = Some(code.clone());
-                    peer_connection.peer = Some(tx.clone());
-
-                    let creator_res = peer_connection.creator.send(ServerMessage::PeerJoined);
-                    let peer_res = tx.send(ServerMessage::RoomJoined);
-
-                    if let Err(_e) = creator_res {
-                        Room::close(&code, &mut connections);
-                    }
-                    if let Err(_e) = peer_res {
-                        Room::close(&code, &mut connections);
-                    }
-                } else {
-                    let _ = tx.send(ServerMessage::Error(ServerError::RoomFull));
-                }
-            } else {
-                let _ = tx.send(ServerMessage::Error(ServerError::RoomNotFound));
-            }
-        }
-        ClientMessage::Relay(message) => {
-            // Send to OTHER peer's tx
-
-            if established_room_code.is_none() {
-                let _ = tx.send(ServerMessage::Error(ServerError::RoomNotFound));
-                return;
-            }
-            let room_code = established_room_code
-                .as_ref()
-                .expect("Early return verifies code exists");
-
-            let mut connections = CONNECTIONS.lock().await;
-
-            let Some(room) = connections.get(room_code) else {
-                let _ = tx.send(ServerMessage::Error(ServerError::RoomNotFound));
-                return;
-            };
-
-            let other_peer = if room.creator.same_channel(tx) {
-                let peer = room.peer.as_ref();
-
-                if peer.is_none() {
-                    let _ = tx.send(ServerMessage::Error(ServerError::PeerNotFound));
-                    return;
-                }
-
-                peer.expect("Early return verifies peer is Some(...)")
-            } else {
-                &room.creator
-            };
-
-            let response = ServerMessage::Relaying(message);
-            let res = other_peer.send(response);
-
-            if res.is_err() {
-                Room::close(room_code, &mut connections);
-            }
-        }
-        ClientMessage::CloseRoom => {
-            if established_room_code.is_none() {
-                let _ = tx.send(ServerMessage::Error(ServerError::RoomNotFound));
-                return;
-            }
-
-            let mut connections = CONNECTIONS.lock().await;
-
-            Room::close(
-                established_room_code
-                    .as_ref()
-                    .expect("Code is established to be Some(...)"),
-                &mut connections,
+        if !CONNECTIONS.lock().await.contains_key(&room_code) {
+            CONNECTIONS.lock().await.insert(
+                room_code.clone(),
+                Room {
+                    creator: tx.clone(),
+                    peer: None,
+                },
             );
+            break;
         }
     }
+
+    *established_room_code = Some(room_code.clone());
+    let response = ServerMessage::RoomCreated(room_code.clone());
+    let _ = tx.send(response);
+}
+
+async fn handle_join_room(
+    tx: &mpsc::UnboundedSender<ServerMessage>,
+    established_room_code: &mut Option<String>,
+    code: String,
+) {
+    if established_room_code.is_some() {
+        let _ = tx.send(ServerMessage::Error(ServerError::AlreadyInRoom));
+        return;
+    }
+
+    let mut connections = CONNECTIONS.lock().await;
+    if let Some(peer_connection) = connections.get_mut(&code) {
+        if peer_connection.peer.is_none() {
+            *established_room_code = Some(code.clone());
+            peer_connection.peer = Some(tx.clone());
+
+            let creator_res = peer_connection.creator.send(ServerMessage::PeerJoined);
+            let peer_res = tx.send(ServerMessage::RoomJoined);
+
+            if let Err(_e) = creator_res {
+                Room::close(&code, &mut connections);
+            }
+            if let Err(_e) = peer_res {
+                Room::close(&code, &mut connections);
+            }
+        } else {
+            let _ = tx.send(ServerMessage::Error(ServerError::RoomFull));
+        }
+    } else {
+        let _ = tx.send(ServerMessage::Error(ServerError::RoomNotFound));
+    }
+}
+
+async fn handle_relay(
+    tx: &mpsc::UnboundedSender<ServerMessage>,
+    established_room_code: &mut Option<String>,
+    message: String,
+) {
+    // Send to OTHER peer's tx
+
+    if established_room_code.is_none() {
+        let _ = tx.send(ServerMessage::Error(ServerError::RoomNotFound));
+        return;
+    }
+    let room_code = established_room_code
+        .as_ref()
+        .expect("Early return verifies code exists");
+
+    let mut connections = CONNECTIONS.lock().await;
+
+    let Some(room) = connections.get(room_code) else {
+        let _ = tx.send(ServerMessage::Error(ServerError::RoomNotFound));
+        return;
+    };
+
+    let other_peer = if room.creator.same_channel(tx) {
+        let peer = room.peer.as_ref();
+
+        if peer.is_none() {
+            let _ = tx.send(ServerMessage::Error(ServerError::PeerNotFound));
+            return;
+        }
+
+        peer.expect("Early return verifies peer is Some(...)")
+    } else {
+        &room.creator
+    };
+
+    let response = ServerMessage::Relaying(message);
+    let res = other_peer.send(response);
+
+    if res.is_err() {
+        Room::close(room_code, &mut connections);
+    }
+}
+
+async fn handle_close_room(
+    tx: &mpsc::UnboundedSender<ServerMessage>,
+    established_room_code: &mut Option<String>,
+) {
+    if established_room_code.is_none() {
+        let _ = tx.send(ServerMessage::Error(ServerError::RoomNotFound));
+        return;
+    }
+
+    let mut connections = CONNECTIONS.lock().await;
+
+    Room::close(
+        established_room_code
+            .as_ref()
+            .expect("Code is established to be Some(...)"),
+        &mut connections,
+    );
 }
